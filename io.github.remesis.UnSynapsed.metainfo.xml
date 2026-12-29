@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.remesis.UnSynapsed</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>UnSynapsed</name>
+  <summary>Configure Razer mice, keyboards, headsets and accessories offline</summary>
+  <description>
+    <p>UnSynapsed is an open-source alternative to Razer Synapse for Windows, macOS and Linux. It configures compatible mice, keyboards, headsets and other accessories without an account or telemetry.</p>
+    <p>Main features:</p>
+    <ul>
+      <li>Remap buttons and keys, add HyperShift layers and assign shortcuts</li>
+      <li>Record, edit and import macros with delays, loops and conditional actions</li>
+      <li>Adjust DPI stages, polling rates, lighting, audio and cooling controls</li>
+      <li>Manage onboard profiles and linked games</li>
+    </ul>
+    <p>Profiles and macros stay on your computer. UnSynapsed works offline and checks for updates only when you ask.</p>
+  </description>
+  <launchable type="desktop-id">io.github.remesis.UnSynapsed.desktop</launchable>
+  <provides>
+    <binary>UnSynapsed</binary>
+  </provides>
+  <categories>
+    <category>Settings</category>
+    <category>HardwareSettings</category>
+  </categories>
+  <keywords>
+    <keyword>Razer</keyword>
+    <keyword>mouse</keyword>
+    <keyword>keyboard</keyword>
+    <keyword>headset</keyword>
+    <keyword>macro</keyword>
+    <keyword>profile</keyword>
+    <keyword>lighting</keyword>
+    <keyword>DPI</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/remesis/UnSynapsed</url>
+  <url type="bugtracker">https://github.com/remesis/UnSynapsed/issues</url>
+  <url type="help">https://github.com/remesis/UnSynapsed/blob/main/docs/guide.md</url>
+  <url type="contribute">https://github.com/remesis/UnSynapsed/blob/main/CONTRIBUTING.md</url>
+  <url type="vcs-browser">https://github.com/remesis/UnSynapsed</url>
+  <developer id="io.github.remesis">
+    <name>remesis</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.7.0" date="2026-12-29">
+      <url type="details">https://github.com/remesis/UnSynapsed/releases/tag/v0.7.0</url>
+    </release>
+  </releases>
+</component>
