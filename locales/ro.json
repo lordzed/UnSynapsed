@@ -9139,7 +9139,7 @@
   "This window": "Această fereastră",
   "This window maps to the full screen.\nPlayback uses absolute positions.": "Această fereastră se mapează pe ecranul complet.\nRedarea folosește poziții absolute.",
   "This would create a circular macro reference.": "Acest lucru ar crea o referință macro circulară.",
-  "This writes Snap Tap to the onboard profile. Switching profiles, disconnecting or closing the app unexpectedly can leave it off.": "Aceasta scrie Snap Tap în profilul din memoria dispozitivului. Comutarea profilurilor, deconectarea sau închiderea aplicației în mod neașteptat o pot opri.",
+  "This writes Snap Tap to the onboard profile. Switching profiles, disconnecting or closing the app unexpectedly can leave it off.": "Snap Tap se salvează în profilul din memoria tastaturii. Funcția poate rămâne dezactivată dacă schimbați profilul, deconectați tastatura sau aplicația se închide brusc.",
   "This zone could not be read. Refresh to retry or create a replacement.": "Această zonă nu a putut fi citită. Actualizează pentru a reîncerca sau pentru a crea un înlocuitor.",
   "Threshold": "Prag",
   "Thumb grid": "Grila pentru degetul mare",
