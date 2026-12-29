@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Matricele rare depășesc limita de import",
   "Spatial Audio": "Audio spațial",
   "Spatial Audio Modes": "Moduri audio spațiale",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "Efectele audio spațiale se aplică doar demonstrației și sunetului redat prin UnSynapsed.",
   "Speaker": "Difuzor",
   "Speaker Configurations": "Configurații difuzoare",
   "Speaker Distance": "Distanța difuzorului",
