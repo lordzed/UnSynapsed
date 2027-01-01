@@ -24,7 +24,7 @@ enum Dialog {
 pub(super) struct Editor {
     table: Option<Table>,
     selected: BTreeSet<u8>,
-    drag: Option<(Pos2, BTreeSet<u8>)>,
+    drag: Option<actuation::SelectionDrag<u8>>,
     pending: bool,
     guide: Option<Guide>,
     heartbeat: Option<Instant>,
@@ -548,9 +548,7 @@ impl Editor {
                 Dialog::Generic => {
                     heading(ui, tr("Generic Switch"));
                     ui.label(tr("Set the full travel for the replacement switches."));
-                    let mut mm = f32::from(self.travel) / 10.;
-                    ui.add(Slider::new(&mut mm, 2.0..=4.0).step_by(0.1).suffix(" mm"));
-                    self.travel = (mm * 10.).round() as u8;
+                    scaled_amount(ui, "generic-travel", &mut self.travel, 20..=40, 1, (" mm", 1), true);
                     ui.label(trf!("Calibrate all {0} selected switches. Cancel restores the previous switch types.", n));
                     tr("CALIBRATE")
                 }

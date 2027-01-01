@@ -7,12 +7,9 @@ use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
 };
-use zbus::{
-    blocking::{Connection, Proxy},
-    zvariant::OwnedValue,
-};
+use zbus::{Connection, OwnedVariant, Proxy};
 
-type Props = HashMap<String, OwnedValue>;
+type Props = HashMap<String, OwnedVariant>;
 type Id = (String, String, String, String);
 type Mode = (String, i32, i32, f64, f64, Vec<f64>, Props);
 type Monitor = (Id, Vec<Mode>, Props);
@@ -145,6 +142,8 @@ fn decode(
         rate,
         rates: mode_ids.keys().copied().collect(),
         colors: Err(String::new()),
+        boe: false,
+        signal: None,
     }
     .normalize()?;
     Ok(Layout {
@@ -158,34 +157,41 @@ fn decode(
     })
 }
 
-fn bus() -> Result<Connection> {
+async fn bus() -> Result<Connection> {
     let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").context("Missing GNOME session")?;
     ensure!(
         addr.split(';')
             .all(|a| a.starts_with("unix:path=") || a.starts_with("unix:abstract=")),
         "A local desktop session is required"
     );
-    Ok(zbus::blocking::connection::Builder::address(addr.as_str())?
-        .method_timeout(Duration::from_millis(1500))
-        .build()?)
+    Ok(crate::dbus::connect(
+        zbus::connection::Builder::address(addr.as_str()),
+        Duration::from_millis(1500),
+    )
+    .await?)
 }
-fn display(bus: &Connection, pid: u16) -> Result<(Proxy<'_>, Layout)> {
-    let proxy = Proxy::new(bus, IFACE, "/org/gnome/Mutter/DisplayConfig", IFACE)?;
+async fn display(pid: u16) -> Result<(Proxy<'static>, Layout)> {
+    let bus = bus().await?;
+    let proxy = Proxy::new(&bus, IFACE, "/org/gnome/Mutter/DisplayConfig", IFACE).await?;
     let data: State = proxy
         .call("GetCurrentState", &())
+        .await
         .context("A GNOME Wayland or local X11 session is required")?;
     Ok((proxy, decode(data, super::external(pid)?.as_ref())?))
 }
+pub(super) fn observed_rate(pid: u16) -> Result<u32> {
+    let (_, layout) = zbus::block_on(display(pid))?;
+    Ok(layout.panel.rate)
+}
 pub(super) fn read(pid: u16) -> Result<Panel> {
-    let bus = bus()?;
-    let (_, mut layout) = display(&bus, pid)?;
+    let (_, mut layout) = zbus::block_on(display(pid))?;
+    layout.panel.boe = super::manufacturer::boe(pid, &layout.connector);
     layout.panel.colors = profiles::read(&layout.connector, pid != super::FAST)
         .map_err(|_| "No associated profiles from the system color manager.".into());
     Ok(layout.panel)
 }
 pub(super) fn change(pid: u16, current: &Panel, target: u32) -> Result<()> {
-    let bus = bus()?;
-    let (proxy, mut d) = display(&bus, pid)?;
+    let (proxy, mut d) = zbus::block_on(display(pid))?;
     ensure!(
         current.same_screen(&d.panel) && current.rate == d.panel.rate,
         "Display layout changed"
@@ -197,24 +203,20 @@ pub(super) fn change(pid: u16, current: &Panel, target: u32) -> Result<()> {
     d.groups[d.index].5[0].1 = mode;
     for method in [0u32, 1] {
         // Verify first. Temporary only. Mutter also checks the serial number.
-        let _: () = proxy.call(
+        let _: () = zbus::block_on(proxy.call(
             "ApplyMonitorsConfig",
             &(d.serial, method, &d.groups, &d.properties),
-        )?;
+        ))?;
     }
     Ok(())
 }
 pub(super) fn select(pid: u16, current: &Panel, name: &str) -> Result<()> {
-    let bus = bus()?;
-    let (_, d) = display(&bus, pid)?;
+    let (_, d) = zbus::block_on(display(pid))?;
     ensure!(
-        current.same_screen(&d.panel)
-            && current.rate == d.panel.rate
-            && current.colors.as_ref().ok()
-                == Some(&profiles::read(&d.connector, pid != super::FAST)?),
+        current.same_screen(&d.panel) && current.rate == d.panel.rate,
         "Display configuration changed"
     );
-    profiles::select(&d.connector, name, pid != super::FAST)
+    profiles::select(&d.connector, name, pid != super::FAST, current)
 }
 
 #[cfg(test)]

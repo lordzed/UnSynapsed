@@ -11,6 +11,49 @@ use actuation::priority::{GamingGate, GateRequest, GateStatus};
 mod power_tests;
 
 impl Session {
+    pub(super) fn dispatch_with_power(
+        &mut self,
+        job: Job,
+        send: &impl Fn(Reply),
+        current: impl Fn(ShortcutPress) -> bool + 'static,
+    ) -> Dispatch {
+        if let Job::GlobalBrightness(request, press) = job {
+            // The dial can target independent devices. Finish an output's
+            // readback or recovery before consulting power for the next one.
+            let mut write = Some(WriteEvidence::NotSent);
+            let report = self
+                .managed_lighting(|s| {
+                    write = None;
+                    s.global_brightness_if(request, move || current(press))
+                })
+                .unwrap_or_else(|| crate::brightness::Report {
+                    errors: vec![scenes::MANAGEMENT_DISABLED.into()],
+                    ..Default::default()
+                });
+            return (Ok(Reply::GlobalBrightness(report)), None, write);
+        }
+        let (pid, press, hold) = match &job {
+            Job::Backlight(r, press) => (r.pid, *press, None),
+            Job::SelectMap(pid, _, action, key, press) => (
+                *pid,
+                *press,
+                matches!(action, crate::bindings::keymaps::Action::Hold(_)).then(|| key.clone()),
+            ),
+            _ => return self.dispatch_editor(job, send),
+        };
+        crate::link::with_shortcut_write(
+            pid,
+            move || {
+                if let Some(key) = hold {
+                    anyhow::ensure!(key.pressed()?, keymaps::Released);
+                }
+                anyhow::ensure!(current(press), "The request expired. Confirm again.");
+                Ok(())
+            },
+            || self.dispatch_editor(job, send),
+        )
+    }
+
     pub(super) fn dispatch_editor(&mut self, job: Job, send: &impl Fn(Reply)) -> Dispatch {
         // The post-write panel opens a fresh connection. If it observes
         // a different slot, the next physical-switch poll already sees
@@ -37,11 +80,13 @@ impl Session {
             }
             let pid = job.lighting_pid(self.link.as_ref().map(|l| l.pid));
             scenes::with_management(&blocked, || match pid {
-                Some(pid) => scenes::with_device_target(pid, || self.dispatch_report(job)),
-                None => self.dispatch_report(job),
+                Some(pid) => {
+                    scenes::with_device_target(pid, || self.dispatch_with_updates(job, send))
+                }
+                None => self.dispatch_with_updates(job, send),
             })
         } else {
-            self.dispatch_report(job)
+            self.dispatch_with_updates(job, send)
         };
         if let Some((pid, reviewed, prior)) = before
             && let Some((current, slot, key)) = self.extra.get(pid).observed_panel()
@@ -90,10 +135,13 @@ pub(super) fn change_reply(
 ) -> Reply {
     use crate::catalog::Control;
     if let Err(e) = edit {
-        if (control.keyboard_backlight(pid) || matches!(
+        if (control.keyboard_backlight(pid)
+            || e.is::<crate::catalog::quick_lighting::StaleLighting>()
+            || matches!(
             control,
             Control::PlaybackEq
                 | Control::MicEq
+                | Control::BluetoothEq(_)
                 | Control::Haptics
                 | Control::HapticProfile
                 | Control::HapticGain
@@ -184,6 +232,29 @@ fn sleeping_and_resumed_workers_reject_old_snap_tap_requests() {
     let before = Instant::now();
     devices.pause_snap_tap(false, &send);
     assert!(!devices.allows_snap_tap(before));
+}
+
+#[test]
+fn linked_bluetooth_profiles_have_separate_editors_until_disconnect() {
+    let mut devices = Devices::default();
+    let profiles: Vec<_> = PRODUCTS
+        .keys()
+        .copied()
+        .filter(|&pid| onboard::bluetooth(pid))
+        .collect();
+    assert!(profiles.contains(&0x00e9));
+    for &pid in &profiles {
+        devices.get(pid);
+        // A foreground switch may inspect and clear this editor even when
+        // the user is still adjusting a different device in the window.
+        assert!(devices.linked.contains_key(&pid), "{pid:04X}");
+    }
+    assert_eq!(devices.linked.len(), profiles.len());
+    devices.forget_removed(&[0x00e9]);
+    assert_eq!(devices.linked.len(), 1);
+    assert!(devices.linked.contains_key(&0x00e9));
+    devices.forget_removed(&[]);
+    assert!(devices.linked.is_empty());
 }
 
 #[test]
@@ -327,7 +398,14 @@ impl Devices {
         self.power.retain(|pid, _| ids.contains(pid));
     }
     pub fn get(&mut self, pid: u16) -> &mut Editor {
-        if pid == crate::catalog::hanbo::PID
+        self.editor_and_profiles(pid).0
+    }
+
+    pub(super) fn editor_and_profiles(
+        &mut self,
+        pid: u16,
+    ) -> (&mut Editor, &mut BTreeMap<u16, side_buttons::Applied>) {
+        let editor = if pid == crate::catalog::hanbo::PID
             || system::dual_power(pid)
             || Audio::Latency.supported(pid)
             || PRODUCTS
@@ -335,13 +413,15 @@ impl Devices {
                 .and_then(crate::catalog::gaming::control)
                 .is_some()
             || crate::catalog::turn::capable(pid)
+            || onboard::bluetooth(pid)
             || onboard::spec(pid).is_some_and(|s| s.slots > 1)
             || PRODUCTS.get(&pid).is_some_and(|p| p.switching())
         {
             self.linked.entry(pid).or_default()
         } else {
             &mut self.other
-        }
+        };
+        (editor, &mut self.local)
     }
     #[cfg(any(windows, target_os = "macos", test))]
     pub fn pause_snap_tap(&mut self, blocked: bool, send: &impl Fn(Reply)) {
@@ -723,8 +803,7 @@ impl Devices {
             let game = if change.next == crate::catalog::Value::FullscreenOnly {
                 // Do not replace an existing rule or write a guessed state
                 // when the foreground query fails.
-                foreground::polling_active()
-                    .map(|(full, _)| full)
+                foreground::gaming::active()
                     .context("Could not read fullscreen state. Try again.")?
             } else {
                 self.game
@@ -866,7 +945,7 @@ impl Devices {
             .hybrid_deferred
             .keys()
             .any(|pid| self.gaming.get(pid).is_some_and(|rule| rule.fullscreen()))
-            .then(|| foreground::polling_active().map(|(full, _)| full))
+            .then(foreground::gaming::active)
             .flatten();
         self.advance_gaming(false, fullscreen, scope, send);
     }
@@ -897,11 +976,18 @@ impl Devices {
             }
         }
     }
+    pub fn receiver_quality(&mut self, pid: u16) -> Option<u8> {
+        self.linked
+            .get_mut(&pid)
+            .unwrap_or(&mut self.other)
+            .receiver_quality(pid)
+    }
+
     pub fn battery(
         &mut self,
         pid: u16,
         routes: &crate::pairing::radio::Routes,
-    ) -> Result<(u8, bool)> {
+    ) -> Result<crate::catalog::Battery> {
         self.linked
             .get_mut(&pid)
             .unwrap_or(&mut self.other)
@@ -938,13 +1024,16 @@ impl Devices {
         Reply::Polling(pid, self.status(pid), message)
     }
     pub fn inspected(&mut self, pid: u16, explicit: bool, send: &impl Fn(Reply)) {
-        let editor = if explicit {
+        let editor = if explicit || crate::catalog::display::supported(pid) {
             self.get(pid)
         } else if let Some(session) = self.linked.get_mut(&pid) {
             session
         } else {
             return;
         };
+        if let Some(links) = editor.display_connections(pid) {
+            send(Reply::DisplayConnections(links));
+        }
         let observed = editor.observed();
         let key = if explicit && let Some((device, slot)) = observed {
             let key = editor.observed_control_key();
@@ -1119,10 +1208,7 @@ impl Devices {
             && c.pid == crate::catalog::vent::PAD
             && matches!(c.next, Value::Vent(_))
         {
-            anyhow::ensure!(
-                !self.cooling.values().any(|rule| rule.hyperboost()),
-                "Stop HyperBoost before changing cooling pad settings."
-            );
+            self.pad_available()?;
         }
         // A local or onboard profile handover retires a native table
         // override before the old bank is left. A physical switch has
@@ -1301,7 +1387,19 @@ impl Devices {
             }
         }
     }
-    fn switched(&mut self, pid: u16, slot: u8, key: Option<Slot>, send: &impl Fn(Reply)) {
+    // This check runs before ending temporary DPI, mappings or lighting.
+    // A missing observation still gets a fresh directory check at dispatch.
+    pub(super) fn stale_switch(&self, ticket: &profiles::Switch) -> bool {
+        !ticket.mouse
+            && self
+                .linked
+                .get(&ticket.pid)
+                .and_then(Editor::observed_panel)
+                .is_some_and(|(pid, id, key)| {
+                    pid == ticket.pid && ticket.source_changed(id, key.as_ref())
+                })
+    }
+    pub(super) fn switched(&mut self, pid: u16, slot: u8, key: Option<Slot>, send: &dyn Fn(Reply)) {
         self.local.remove(&pid);
         self.gaming.remove(&pid);
         if let Some(gate) = self.snap_tap.get_mut(&pid)
@@ -1336,17 +1434,19 @@ impl Devices {
             self.switched(pid, slot, key, send);
         }
         let fullscreen = self.gaming.values().any(|rule| rule.fullscreen());
-        let full = if fullscreen || !self.policies.is_empty() {
-            foreground::polling_active().map(|(full, _)| full)
+        let observation = if fullscreen || !self.policies.is_empty() {
+            foreground::polling_observation(foreground::gaming::has_folders())
         } else {
             None
         };
+        // Both automatic features share the filtered fullscreen observation.
+        let gaming = foreground::gaming::decision(observation.as_ref());
         if !self.policies.is_empty() {
-            self.rates(full, send);
+            self.rates(gaming, send);
         }
         // Unknown foreground is not a transition. Pending linked-game
         // rules are retried here even when the game's state did not change.
-        self.advance_gaming(false, full, scope, send);
+        self.advance_gaming(false, gaming, scope, send);
     }
 
     fn rates(&mut self, full: Option<bool>, send: &impl Fn(Reply)) {
@@ -1388,6 +1488,24 @@ impl Devices {
     }
     pub fn has_power_rule(&self, pid: u16) -> bool {
         self.power.contains_key(&pid)
+    }
+    pub(super) fn backlight(
+        &mut self,
+        request: backlight::Request,
+        memory: &mut backlight::Memory,
+        routes: &crate::pairing::radio::Routes,
+        supply: impl FnOnce() -> Supply,
+    ) -> Result<u8> {
+        let pid = request.pid;
+        let Some(rule) = self.power.get_mut(&pid) else {
+            return memory.apply(request, routes);
+        };
+        anyhow::ensure!(!routes.contains_key(&pid), "Keyboard connection changed");
+        let editor = self
+            .linked
+            .get_mut(&pid)
+            .context("Read the system lights first.")?;
+        rule.backlight(editor, memory, request, supply)
     }
     pub fn stop_power(&mut self, pid: u16) -> Result<()> {
         if let Some(mut old) = self.power.remove(&pid) {
@@ -1457,7 +1575,11 @@ impl Session {
 }
 
 impl Devices {
-    pub fn cooling_edit(&mut self, r: system::cooling::session::Request) -> Result<()> {
+    pub fn cooling_edit(
+        &mut self,
+        r: system::cooling::session::Request,
+        attempted: &mut bool,
+    ) -> Result<()> {
         use system::cooling::session::Rule;
         let pid = r.pid;
         if let Some((plan, previous)) = r.plan {
@@ -1472,32 +1594,45 @@ impl Devices {
                     "Stop the current fan rule before changing the performance mode."
                 );
             }
-            let rule = Rule::start(self.get(pid), pid, r.profile, plan, previous)?;
+            let rule = Rule::start(self.get(pid), pid, r.profile, plan, previous, attempted)?;
             self.cooling.insert(pid, rule);
         } else if let Some(rule) = self.cooling.remove(&pid) {
+            *attempted = true;
             rule.stop()?;
         }
         Ok(())
     }
-    pub fn tick_cooling(&mut self, send: &impl Fn(Reply)) -> system::cooling::session::Active {
-        if self.cooling.is_empty() {
+}
+
+impl Session {
+    pub(super) fn tick_cooling(
+        &mut self,
+        send: &impl Fn(Reply),
+    ) -> system::cooling::session::Active {
+        if self.extra.cooling.is_empty() {
             return BTreeMap::new();
         }
         let mut active = BTreeMap::new();
-        for (pid, mut rule) in std::mem::take(&mut self.cooling) {
+        for (pid, mut rule) in std::mem::take(&mut self.extra.cooling) {
             match rule.tick() {
                 Ok(()) => {
                     active.insert(pid, rule.status());
-                    self.cooling.insert(pid, rule);
+                    self.extra.cooling.insert(pid, rule);
                 }
                 Err(e) => {
                     let extra = rule
                         .stop()
                         .err()
                         .map_or(String::new(), |error| format!("\n{error:#}"));
-                    send(Reply::Error(format!(
-                        "Automatic fan control stopped.\n{e:#}{extra}\nRead the current fan settings."
-                    )));
+                    // Inventory removes rules on a changed arrival before
+                    // another tick. Pair the error with that same connection.
+                    send(Reply::CoolingStopped(
+                        pid,
+                        self.arrival(pid),
+                        format!(
+                            "Automatic fan control stopped.\n{e:#}{extra}\nRead the current fan settings."
+                        ),
+                    ));
                 }
             }
         }
@@ -1506,20 +1641,30 @@ impl Devices {
 }
 
 impl Devices {
+    pub(super) fn pad_available(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.cooling.values().any(|rule| rule.hyperboost()),
+            "Stop HyperBoost before changing cooling pad settings."
+        );
+        anyhow::ensure!(
+            !self.fans.contains_key(&crate::catalog::vent::PAD),
+            "Stop the current fan session before starting another"
+        );
+        Ok(())
+    }
+
     pub fn fan_edit(&mut self, r: crate::catalog::vent::session::Request) -> Result<()> {
         use crate::catalog::vent::session::Rule;
         let pid = r.pid;
-        if pid == crate::catalog::vent::PAD && r.start.is_some() {
-            anyhow::ensure!(
-                !self.cooling.values().any(|rule| rule.hyperboost()),
-                "Stop HyperBoost before changing cooling pad settings."
-            );
-        }
         if r.start.is_some() {
-            anyhow::ensure!(
-                !self.fans.contains_key(&pid),
-                "Stop the current fan session before starting another"
-            );
+            if pid == crate::catalog::vent::PAD {
+                self.pad_available()?;
+            } else {
+                anyhow::ensure!(
+                    !self.fans.contains_key(&pid),
+                    "Stop the current fan session before starting another"
+                );
+            }
             if let Some(rule) = Rule::begin(self.get(pid), r)? {
                 self.fans.insert(pid, rule);
             }

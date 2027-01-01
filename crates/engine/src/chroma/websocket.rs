@@ -1,5 +1,5 @@
 //! Razer's WebSocket v4 messages use «endpoint» in the JSON object.
-//! https://assets.razerzone.com/dev_portal/websocket/html/pages.html
+//! <https://assets.razerzone.com/dev_portal/websocket/html/pages.html>
 //! Initialization, grants, validation and teardown are shared with REST.
 use super::{
     Feed,
@@ -175,6 +175,8 @@ pub(super) async fn handle(
 
 #[cfg(test)]
 mod tests {
+    mod revisions;
+
     use super::*;
     use crate::{
         catalog::PRODUCTS,

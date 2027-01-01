@@ -2,6 +2,9 @@
 //! Linked Games can remember explicitly reviewed mappings. Device tests are temporary.
 pub(super) mod labels;
 mod linked;
+#[cfg(target_os = "linux")]
+mod wayland;
+pub(super) use linked::follow as follow_profile;
 mod workspaces;
 use super::*;
 use crate::catalog::onboard::actuation::priority::{GateLease, GateStatus};
@@ -15,6 +18,9 @@ use std::time::{Duration, Instant};
 pub(super) use workspaces::DesktopAccess;
 
 pub(super) const LEGACY_MACRO_HINT: &str = "M1–M5 normally send F13–F17 during playback. Those keys on other keyboards may trigger the same actions. Some Fn shortcuts may change while the program has focus.";
+pub(super) const WHEEL_SCOPE: &str = "Local button playback disables the selected scroll directions on all mice while the chosen program has focus.";
+const WHEEL_STOP: &str = "Switch away to scroll normally. Stop or unplug the receiver to end the session. Your other assignments stay saved.";
+const WHEEL_ENABLE: &str = "Disable for all mice this session";
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,21 +129,25 @@ struct HybridRecovery {
 // of the entire 20-key grid. A regular key link never enters this mode.
 // https://github.com/openrazer/openrazer/issues/2916
 const KEYPAD_TRAVEL_WARNING: &str = "Travel mode can disable normal input from all 20 main keys, even outside the game. Stop the test or playback to restore them. Reconnect the keypad if needed.";
-fn keypad_travel_warning(ui: &mut Ui) {
+pub(super) fn keypad_travel_warning(ui: &mut Ui) {
     ui.colored_label(Color32::from_rgb(243, 185, 76), tr(KEYPAD_TRAVEL_WARNING));
 }
 
 #[derive(Default)]
 pub(super) struct State {
+    #[cfg(target_os = "linux")]
+    wayland: wayland::Check,
     access: DesktopAccess,
     selected: Option<String>,
     armed: Option<Session>,
+    shortcut: Option<linked::Active>,
     linked: Vec<Session>,
     session_only: bool,
     retry_link: Option<(String, Instant)>,
     last_mouse_open: Option<(u16, Instant)>,
     failed_link: Option<String>,
     release_error: Option<String>,
+    release_acknowledged: bool,
     tester: Option<PadTest>,
     check: Option<Instant>,
     pub(super) blocks: Option<crate::game_input::blocking::Session>,
@@ -181,6 +191,7 @@ impl App {
             || self.game_keys.tester.as_ref().is_some_and(|t| t.pid == pid)
     }
     fn stop_local_keys(&mut self) {
+        self.game_keys.shortcut = None;
         if let Some(mut s) = self.game_keys.armed.take()
             && let Err(e) = s.stop()
         {
@@ -192,6 +203,7 @@ impl App {
     }
     fn key_release_failed(&mut self, message: String) {
         self.game_keys.release_error = Some(message.clone());
+        self.game_keys.release_acknowledged = false;
         self.info(message);
     }
     #[cfg(test)]
@@ -208,6 +220,75 @@ impl App {
     }
     fn conflicting_shortcut(&self, c: &Config) -> Option<String> {
         self.shortcut_using(|u| c.conflicts_with(u))
+    }
+    fn manual_profile(&self, p: &Product, physical: bool) -> anyhow::Result<Config> {
+        let set = self.library.products.get(&p.model);
+        if physical {
+            Config::physical_buttons(p, set, &self.library.macros)
+        } else {
+            Config::reviewed(p, set, &self.library.macros)
+        }
+    }
+    fn manual_input_config(&self, p: &Product, config: Config) -> anyhow::Result<Config> {
+        if config.requires_physical_buttons() {
+            anyhow::ensure!(
+                cfg!(windows) || crate::game_keys::mouse_ports::wayland(p.pid),
+                "These buttons need Windows to identify the correct USB input."
+            );
+            anyhow::ensure!(
+                cfg!(windows) || crate::game_input::device_scoped(),
+                "These buttons need Windows or a Wayland session with device access."
+            );
+        }
+        if config.requires_physical_buttons() || config.disabled_wheel_session() {
+            let arrival = self
+                .hardware
+                .arrival(p.pid)
+                .filter(|u| {
+                    u.pid == p.pid
+                        && !u.bluetooth
+                        && !self.hardware.radios.contains_key(&p.pid)
+                        && *u != u.persistent()
+                        && self.hardware.inventory_current
+                        && !self.hardware.inventory_failed()
+                        && self
+                            .hardware
+                            .connected
+                            .iter()
+                            .filter(|&&id| id == p.pid)
+                            .count()
+                            == 1
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("The selected device changed. Refresh the device list.")
+                })?;
+            let mut selected = config;
+            selected.bind_input(p.pid, arrival, None)?;
+            #[cfg(target_os = "linux")]
+            selected.wayland_inputs()?;
+            return Ok(selected);
+        }
+        #[cfg(target_os = "linux")]
+        if crate::game_input::device_scoped() && config.needs_filter() {
+            let arrival = self
+                .hardware
+                .arrival(p.pid)
+                .ok_or_else(|| anyhow::anyhow!("Input device changed"))?;
+            let radio = if self.hardware.radios.contains_key(&p.pid) {
+                Some(
+                    self.hardware
+                        .receiver_slots
+                        .get(&arrival.pid)
+                        .ok_or_else(|| anyhow::anyhow!("Input device changed"))?,
+                )
+            } else {
+                None
+            };
+            return config.for_wayland(p.pid, arrival, radio);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = p;
+        Ok(config)
     }
     fn applicable(&self, session: &Session) -> bool {
         if self.closing
@@ -234,14 +315,42 @@ impl App {
         let product = &PRODUCTS[&session.pid];
         let set = self.library.products.get(&product.model);
         set.is_some_and(|s| s.selected == session.profile)
-            && Config::reviewed(product, set, &self.library.macros)
+            && self
+                .manual_profile(product, session.config.requires_physical_buttons())
+                .and_then(|config| self.manual_input_config(product, config))
                 .is_ok_and(|c| c == session.config)
     }
+    /// The watch is keyed by logical keyboard, physical arrival and active slot.
+    /// A paired keyboard reports through the receiver, not its own USB interface.
+    pub(super) fn gaming_indicator_target(
+        &self,
+        pid: u16,
+    ) -> Option<(crate::catalog::units::Unit, Option<u8>)> {
+        let unique = |id| self.hardware.connected.iter().filter(|&&p| p == id).count() == 1;
+        if !self.inventory_available() || !self.hardware.inventory_current || !unique(pid) {
+            return None;
+        }
+        let receiver = self.hardware.radios.get(&pid).copied();
+        let unit = self.hardware.arrival(pid)?;
+        if unit.bluetooth
+            || unit.pid != receiver.unwrap_or(pid)
+            || receiver.is_some_and(|id| !unique(id) || !crate::pairing::carries(id, pid))
+        {
+            return None;
+        }
+        let slot = if crate::catalog::onboard::spec(pid).is_some_and(|s| s.slots > 1) {
+            Some(self.active_catalog_slot(pid)?)
+        } else {
+            None
+        };
+        Some((unit, slot))
+    }
+
     /// A software-only selector follows the same policy as Gaming Mode.
     /// Where there is a native indicator, require a fresh worker read for
     /// the current physical device and slot instead of trusting the draft.
     fn input_gaming_active(&self, config: &Config) -> bool {
-        use crate::catalog::{Value, gaming, onboard};
+        use crate::catalog::{Value, gaming};
         let Some(pid) = config.gaming_only else {
             return true;
         };
@@ -252,16 +361,8 @@ impl App {
             return false;
         }
         if gaming::control(p).is_some() {
-            let Some(unit) = self.hardware.arrival(pid) else {
+            let Some((unit, slot)) = self.gaming_indicator_target(pid) else {
                 return false;
-            };
-            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
-                let Some(slot) = self.active_catalog_slot(pid) else {
-                    return false;
-                };
-                Some(slot)
-            } else {
-                None
             };
             return self.worker.gaming_active(pid, unit, slot);
         }
@@ -269,9 +370,7 @@ impl App {
             return false;
         };
         let game = match mode {
-            Value::FullscreenOnly => {
-                crate::foreground::polling_active().is_some_and(|(full, _)| full)
-            }
+            Value::FullscreenOnly => crate::foreground::gaming::active() == Some(true),
             Value::GameOnly => self.games.game_open(),
             _ => false,
         };
@@ -1339,6 +1438,9 @@ impl App {
         }
         self.poll_keyboard_blocks(ctx);
         self.poll_pad_test(ctx);
+        if self.poll_local_shortcut(ctx) {
+            return;
+        }
         self.poll_linked_keys(ctx);
         let Some(s) = self.game_keys.armed.as_ref() else {
             return;
@@ -1481,6 +1583,25 @@ impl App {
         }
     }
     pub(in crate::ui) fn key_session_card(&mut self, ui: &mut Ui, p: &Product) {
+        if crate::game_keys::mouse_ports::model(p) {
+            // Keep the separate opt-ins for the identified mouse and
+            // desktop playback (on docks, only disabled wheel directions).
+            let active = self
+                .game_keys
+                .armed
+                .as_ref()
+                .filter(|s| s.pid == p.pid)
+                .map(|s| s.config.requires_physical_buttons());
+            if active != Some(false) {
+                ui.push_id("local-mouse-buttons", |ui| self.session_card(ui, p, true));
+            }
+            if active == Some(true) {
+                return;
+            }
+        }
+        self.session_card(ui, p, false);
+    }
+    fn session_card(&mut self, ui: &mut Ui, p: &Product, physical: bool) {
         let mouse = crate::game_keys::assignments::mouse(p);
         if self.game_keys.tester.is_some()
             || !(mouse || matches!(p.family, "Keyboard" | "Keypad" | "Laptop"))
@@ -1488,7 +1609,7 @@ impl App {
             return;
         }
         let set = self.library.products.get(&p.model);
-        let config = match Config::reviewed(p, set, &self.library.macros) {
+        let config = match self.manual_profile(p, physical) {
             Ok(c) if c.empty() && c.skipped().is_empty() => return,
             Ok(c) => c,
             Err(e) => {
@@ -1500,10 +1621,14 @@ impl App {
             return;
         };
         let profile = set.selected.clone();
+        let wheel = config.disabled_wheel_session();
+        let all_mice = wheel && !crate::game_input::device_scoped();
         let content = |ui: &mut Ui| {
             heading(
                 ui,
-                if mouse {
+                if physical {
+                    tr("Buttons on this mouse")
+                } else if mouse {
                     tr("Local button playback")
                 } else {
                     tr("Local key playback")
@@ -1513,11 +1638,24 @@ impl App {
                 self.linked_key_status(ui);
                 return;
             }
+            if wheel && self.game_keys.armed.as_ref().is_none_or(|s| s.pid == p.pid) {
+                // Keep both the directions and the scope visible, even
+                // after starting. A collapsed list could conceal a change.
+                for label in config.assigned() {
+                    ui.label(labels::assignment(label));
+                }
+                if all_mice {
+                    ui.colored_label(Color32::from_rgb(243, 185, 76), tr(WHEEL_SCOPE));
+                } else {
+                    caption(ui, notice(config.warning(mouse)));
+                }
+                caption(ui, tr(WHEEL_STOP));
+            }
             if self.game_keys.armed.is_some() {
                 self.game_key_status(ui);
                 return;
             }
-            if !config.assigned().is_empty() {
+            if !wheel && !config.assigned().is_empty() {
                 let count = config.assigned().len();
                 CollapsingHeader::new(trf!("Key assignments  ·  {0}", count))
                     .default_open(count <= 6)
@@ -1631,7 +1769,11 @@ impl App {
                     .map(crate::bindings::key_name)
                     .collect::<Vec<_>>();
                 if !quiet.is_empty() {
-                    ui.colored_label(Color32::from_rgb(243,185,76),tr("Keyboard Input Passthrough is off. This also mutes ordinary keys on other keyboards while the game has focus."));
+                    ui.colored_label(Color32::from_rgb(243,185,76),if crate::game_input::device_scoped() {
+                        tr("Mutes ordinary keys on this device while the selected game has focus.")
+                    } else {
+                        tr("Keyboard Input Passthrough is off. This also mutes ordinary keys on other keyboards while the game has focus.")
+                    });
                     ui.collapsing(trf!("Show {0} additional muted keys", quiet.len()), |ui| {
                         ui.label(quiet.join("   "));
                     });
@@ -1641,7 +1783,17 @@ impl App {
             if let Some(labels) = config.blocked_labels() {
                 ui.label(trf!("Disabled    {0}", labels));
             }
-            caption(ui, notice(config.warning(mouse)));
+            if physical {
+                if !Self::physical_button_notice(ui, p.pid) {
+                    return;
+                }
+            } else if !wheel {
+                caption(ui, notice(config.warning(mouse)));
+            }
+            #[cfg(target_os = "macos")]
+            if config.needs_filter() {
+                super::desktop::mac_permissions::local_input(ui);
+            }
             if config.legacy_macros().is_some() {
                 caption(ui, tr(LEGACY_MACRO_HINT));
             }
@@ -1658,6 +1810,13 @@ impl App {
                 );
                 return;
             }
+            let config = match self.manual_input_config(p, config) {
+                Ok(c) => c,
+                Err(e) => {
+                    caption(ui, notice(e.to_string()));
+                    return;
+                }
+            };
             let links = self.game_links();
             let mut games = links
                 .iter()
@@ -1688,19 +1847,53 @@ impl App {
                                 .on_hover_text(path.display().to_string());
                         }
                     });
-                start = ui
-                    .add_enabled(
-                        selection(current).is_some() && self.game_keys.release_error.is_none(),
-                        Button::new(if config.travel.is_some() {
-                            tr("Test switches")
-                        } else {
-                            tr("Enable for this session")
-                        }),
-                    )
-                    .clicked();
+                if !wheel {
+                    start = ui
+                        .add_enabled(
+                            selection(current).is_some() && self.game_keys.release_error.is_none(),
+                            Button::new(if physical && cfg!(windows) {
+                                tr("Enable extra actions for this session")
+                            } else if config.travel.is_some() {
+                                tr("Test switches")
+                            } else {
+                                tr("Enable for this session")
+                            }),
+                        )
+                        .clicked();
+                }
             });
+            if wheel {
+                use crate::game_keys::pointer::Button as Mouse;
+                // A press begun before a reconnect, program change or
+                // different direction selection cannot approve the new scope.
+                let target = selection(current);
+                let review = (
+                    "disable-scroll",
+                    self.hardware.arrival(p.pid),
+                    &profile,
+                    target,
+                    config.uses(Mouse::Up as u8),
+                    config.uses(Mouse::Down as u8),
+                );
+                let text = if all_mice {
+                    tr(WHEEL_ENABLE)
+                } else {
+                    tr("Enable for this session")
+                };
+                start = ui
+                    .push_id(review, |ui| {
+                        ui.add_enabled(
+                            target.is_some() && self.game_keys.release_error.is_none(),
+                            Button::new(text).wrap(),
+                        )
+                    })
+                    .inner
+                    .clicked();
+            }
             if let Some((id, _, path)) = selection(current) {
                 caption(ui, path.display().to_string());
+                #[cfg(target_os = "linux")]
+                self.game_keys.wayland.show(ui, path, &config);
                 if start {
                     match Session::new(
                         p.pid,
@@ -1725,6 +1918,30 @@ impl App {
             card(ui, content);
         }
         ui.add_space(12.);
+    }
+
+    pub(in crate::ui) fn physical_button_notice(ui: &mut Ui, pid: u16) -> bool {
+        let scoped = crate::game_keys::mouse_ports::wayland(pid);
+        let wayland = scoped && crate::game_input::device_scoped();
+        let message = if wayland {
+            "Wayland temporarily routes the selected Razer inputs through evdev and /dev/uinput while this program is focused. Other controls pass through."
+        } else if cfg!(windows) {
+            "Windows keeps the original click, scroll or keystroke. Only this mouse triggers the extra action while the selected program has focus."
+        } else if !scoped {
+            "These buttons need Windows to identify the correct USB input."
+        } else {
+            "These buttons need Windows or a Wayland session with device access."
+        };
+        caption(ui, tr(message));
+        if crate::game_keys::mouse_ports::basic_switch(pid) {
+            caption(
+                ui,
+                tr(
+                    "Set the switch under the mouse to 123. The thumb buttons use the number row in this mode.",
+                ),
+            );
+        }
+        cfg!(windows) || wayland
     }
 }
 
@@ -1884,6 +2101,255 @@ impl App {
             }
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dock_wheel_requires_its_own_review_after_a_change_or_reconnect() -> anyhow::Result<()> {
+    use crate::{
+        bindings::{ActionKind, Binding},
+        catalog::units::Unit,
+        game_keys::{mouse_ports::EPIC_DOCK as DOCK, pointer::Button as Mouse},
+        games::Game,
+        product::Assignment,
+        ui::test_input::{drag, label},
+    };
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    configure(&ctx);
+    let (mut app, script) = App::scripted(&ctx);
+    app.test_desktop(&dir);
+    let path = dir.path().join("viewer.exe");
+    std::fs::write(&path, [])?;
+    assert!(
+        app.save_game_links(
+            [(
+                "viewer.exe".into(),
+                Game {
+                    program: Some(path),
+                    ..Game::new_link()
+                }
+            )]
+            .into()
+        )
+    );
+    let p = &PRODUCTS[&DOCK];
+    app.hardware.inventory_current = true;
+    app.hardware.connected = vec![DOCK];
+    app.hardware.select(DOCK);
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+    let set = app.library.products.entry(DOCK).or_default();
+    let layer = &mut set.entries.get_mut("Default").unwrap()[0];
+    let disabled = Assignment {
+        binding: Binding::new(ActionKind::Disabled),
+        name: None,
+    };
+    layer.insert("ScrollUp".into(), disabled.clone());
+    for id in ["KEY_1", "ScrollDown"] {
+        layer.insert(
+            id.into(),
+            Assignment {
+                binding: Binding {
+                    value: 8,
+                    ..Binding::new(ActionKind::Shortcut)
+                },
+                name: None,
+            },
+        );
+    }
+    let saved = serde_json::to_vec(set)?;
+    let frame = |app: &mut App, events, scale| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(if scale == 1. { 420. } else { 354. }, 1440.),
+            )),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        crate::ui::offscreen_frame(&ctx, input, |ui| app.key_session_card(ui, p))
+    };
+    for &language in Language::ALL {
+        language.activate();
+        configure_fonts(&ctx);
+        for scale in [1., 1.5] {
+            let output = frame(&mut app, vec![], scale);
+            for phrase in [WHEEL_ENABLE, WHEEL_SCOPE, WHEEL_STOP] {
+                let translated = tr(phrase);
+                if language != Language::English {
+                    assert_ne!(translated, phrase, "{language:?}");
+                }
+                let (clip, text) = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == translated => Some((s.clip_rect, t)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{language:?} {phrase}"));
+                let bounds = text.visual_bounding_rect();
+                assert!(
+                    !text.galley.elided && clip.expand(1.).contains_rect(bounds),
+                    "{language:?} {bounds:?} {clip:?}"
+                );
+                if phrase == WHEEL_ENABLE {
+                    assert!(output.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(b) if b.rect.height() < 100. && b.rect.expand(1.).contains_rect(bounds))
+                    }), "{language:?} {bounds:?}");
+                }
+            }
+            assert!(label(&output, tr(WHEEL_SCOPE)).y < label(&output, tr(WHEEL_ENABLE)).y);
+        }
+    }
+    Language::English.activate();
+    let click = |app: &mut App, name| {
+        let pos = label(&frame(app, vec![], 1.), name);
+        frame(app, drag(pos, pos, PointerButton::Primary).into(), 1.);
+    };
+    click(&mut app, WHEEL_ENABLE);
+    assert!(app.game_keys.armed.is_none()); // No program chosen.
+    app.game_keys.selected = Some("viewer.exe".into());
+    let pos = label(&frame(&mut app, vec![], 1.), WHEEL_ENABLE);
+    let [hover, press, _, release] = drag(pos, pos, PointerButton::Primary);
+    frame(&mut app, vec![hover, press], 1.);
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 2));
+    frame(&mut app, vec![release], 1.);
+    assert!(
+        app.game_keys.armed.is_none(),
+        "the old press cannot authorize a new receiver"
+    );
+    click(&mut app, WHEEL_ENABLE);
+    let session = app.game_keys.armed.as_ref().unwrap();
+    assert!(session.config.disabled_wheel_session() && app.applicable(session));
+    assert!(session.config.uses(Mouse::Up as u8));
+    assert!(!session.config.uses(Mouse::Down as u8) && !session.config.uses(30));
+    click(&mut app, "Stop");
+    assert!(app.game_keys.armed.is_none());
+    assert_eq!(serde_json::to_vec(&app.library.products[&DOCK])?, saved);
+    click(&mut app, "Enable extra actions for this session");
+    let session = app.game_keys.armed.as_ref().unwrap();
+    assert!(session.config.requires_physical_buttons() && app.applicable(session));
+    assert!(!session.config.uses(Mouse::Up as u8));
+    assert!(session.config.uses(Mouse::Down as u8) && session.config.uses(30));
+    click(&mut app, "Stop");
+    click(&mut app, WHEEL_ENABLE);
+    assert!(app.game_keys.armed.is_some());
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 3));
+    app.poll_game_keys(&ctx);
+    assert!(app.game_keys.armed.is_none());
+    click(&mut app, WHEEL_ENABLE);
+    assert!(app.game_keys.armed.is_some());
+    app.library
+        .products
+        .get_mut(&DOCK)
+        .unwrap()
+        .entries
+        .get_mut("Default")
+        .unwrap()[0]
+        .insert("ScrollDown".into(), disabled);
+    app.poll_game_keys(&ctx);
+    assert!(app.game_keys.armed.is_none());
+    app.library
+        .products
+        .insert(DOCK, serde_json::from_slice(&saved)?);
+    frame(&mut app, vec![], 1.);
+    assert!(app.game_keys.armed.is_none() && script.next_request().is_none());
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn epic_manual_session_stops_on_unplug_replug_or_profile_edit() -> anyhow::Result<()> {
+    use crate::{
+        bindings::{ActionKind, Binding},
+        catalog::units::Unit,
+        game_keys::mouse_ports::EPIC_DOCK as DOCK,
+        games::Game,
+        product::Assignment,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("viewer.exe");
+    std::fs::write(&path, [])?;
+    let mut app = App::workspace(&Context::default());
+    app.test_desktop(&dir);
+    assert!(
+        app.save_game_links(
+            [(
+                "viewer.exe".into(),
+                Game {
+                    program: Some(path.clone()),
+                    ..Game::new_link()
+                }
+            )]
+            .into()
+        )
+    );
+    let p = &PRODUCTS[&DOCK];
+    let set = app.library.products.entry(DOCK).or_default();
+    set.entries.get_mut("Default").unwrap()[0].insert(
+        "KEY_1".into(),
+        Assignment {
+            binding: Binding {
+                value: 8,
+                ..Binding::new(ActionKind::Shortcut)
+            },
+            name: None,
+        },
+    );
+    app.hardware.inventory_current = true;
+    app.hardware.connected = vec![DOCK];
+    app.hardware.selected = Some(DOCK);
+    let unit = Unit::new(DOCK, b"dock", 10);
+    let config = app.manual_profile(p, true)?;
+    assert!(app.manual_profile(p, false)?.empty());
+    assert!(app.manual_input_config(p, config.clone()).is_err());
+    app.hardware.arrivals.insert(DOCK, unit.persistent());
+    assert!(app.manual_input_config(p, config.clone()).is_err());
+    app.hardware.arrivals.insert(DOCK, unit);
+    let session = Session::new(
+        DOCK,
+        "Default".into(),
+        "viewer.exe".into(),
+        path,
+        app.manual_input_config(p, config)?,
+        &app.worker,
+    )?;
+    assert!(app.applicable(&session));
+    app.hardware.connected.clear();
+    assert!(!app.applicable(&session));
+    app.hardware.connected = vec![DOCK, DOCK];
+    assert!(!app.applicable(&session));
+    app.hardware.connected.pop();
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 11));
+    assert!(!app.applicable(&session));
+    app.hardware.arrivals.insert(DOCK, unit);
+    app.hardware.inventory_current = false;
+    assert!(!app.applicable(&session));
+    app.hardware.inventory_current = true;
+    assert!(app.applicable(&session));
+    app.library
+        .products
+        .get_mut(&DOCK)
+        .unwrap()
+        .entries
+        .get_mut("Default")
+        .unwrap()[0]
+        .clear();
+    assert!(!app.applicable(&session));
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

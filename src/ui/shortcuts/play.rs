@@ -2,7 +2,55 @@
 //! small references in the queue, never copies of an expanded timeline.
 use super::*;
 use playback::Target;
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
+#[cfg(test)]
+use std::time::Instant;
+
+impl App {
+    /// Key Binds also lists saved, disabled links. The trigger stored on
+    /// a device is a chord, so its playback method lives on the link.
+    pub(in crate::ui) fn macro_shortcut_labels<'a>(
+        &'a self,
+        selected: &'a str,
+    ) -> impl Iterator<Item = (Binding, String)> + 'a {
+        self.global_links().iter().filter_map(move |link| {
+            let Destination::Macro {
+                name,
+                revision,
+                method,
+            } = &link.action
+            else {
+                return None;
+            };
+            if name != selected {
+                return None;
+            }
+            let mode = match method {
+                Playback::Multiple(n) => trf!("Play {0}×", n),
+                other => tr(other.label()).to_owned(),
+            };
+            let status = if !link.enabled {
+                Some(tr("Disabled"))
+            } else if self.revisions().get(name) != Some(revision) {
+                Some(tr("Review"))
+            } else if self.shortcuts.tester.is_some() {
+                Some(tr("Local playback · Paused"))
+            } else if !self.shortcuts.trigger_available(link.chord) {
+                Some(tr("Unregistered"))
+            } else {
+                self.shortcuts
+                    .last_macro
+                    .as_ref()
+                    .and_then(|report| report.message(link))
+            };
+            let mut label = format!("{} · {mode}", link.chord.label());
+            if let Some(status) = status {
+                label = format!("{status} · {label}");
+            }
+            Some((link.chord.binding(), label))
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Request {
@@ -61,19 +109,19 @@ impl Report {
 }
 
 #[derive(Default)]
-pub(super) struct Queue(VecDeque<(Instant, Request)>);
+pub(super) struct Queue(VecDeque<(PressTime, Request)>);
 
 impl Queue {
-    fn push(&mut self, now: Instant, item: Request) -> bool {
+    fn push(&mut self, now: PressTime, item: Request) -> bool {
         if self.0.len() >= 31 {
             return false;
         }
         self.0.push_back((now, item));
         true
     }
-    fn pop(&mut self, now: Instant, links: &[Link]) -> Option<Request> {
+    fn pop(&mut self, now: PressTime, links: &[Link]) -> Option<Request> {
         let (t, r) = self.0.pop_front()?;
-        if now.saturating_duration_since(t) >= Duration::from_secs(120) || !r.armed(links) {
+        if t.age_at(now) >= Duration::from_secs(120) || !r.armed(links) {
             self.0.clear();
             return None;
         }
@@ -85,11 +133,14 @@ impl State {
     pub(in crate::ui) fn links_changed(&mut self, previous: &[Link], next: &[Link]) {
         // The desktop can keep the registration when the action on a key
         // changes. A press from before Save belongs to the old assignment.
+        self.tester = None;
         self.registry.discard_pending();
+        self.stand.links_changed();
         self.sensitivity.retain(|key, _| {
             previous.iter().find(|l| l.chord == *key) == next.iter().find(|l| l.chord == *key)
         });
         self.wheel_readings.retain_links(next);
+        self.room.retain_links(next);
         if self.fly.as_ref().is_some_and(|g| !g.saved(next)) {
             self.fly = None;
         }
@@ -146,7 +197,7 @@ impl State {
         }
     }
     fn enqueue(&mut self, request: Request) -> bool {
-        if self.queue.push(Instant::now(), request) {
+        if self.queue.push(PressTime::now(), request) {
             return true;
         }
         // The OS listener and device queue may both have more of this
@@ -157,6 +208,7 @@ impl State {
     }
 
     pub(super) fn cancel_playback(&mut self) {
+        self.stand.playback = None;
         self.toggle_at = None;
         self.device_step = None;
         self.devices = Default::default();
@@ -335,8 +387,11 @@ impl App {
         let links = self.global_links();
         let armed = (s.trigger.is_none()
             && self
-                .active_stand_id()
-                .is_some_and(|v| self.shortcuts.stand.is_active(v)))
+                .shortcuts
+                .stand
+                .playback
+                .as_ref()
+                .is_some_and(|origin| origin.current(self)))
             || links.iter().any(|l| {
                 l.enabled
                     && Some(l.chord) == s.trigger
@@ -364,7 +419,7 @@ impl App {
             return;
         }
         if let Some(r) = s.request() {
-            self.perform_macro_control(r, s.target.active());
+            self.perform_macro_control(r, &s);
             self.shortcuts.playing = Some(s);
             return;
         }
@@ -381,6 +436,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             playback::Progress::Done => {
+                self.shortcuts.stand.playback = None;
                 self.shortcuts.devices = Default::default();
                 // Starting a worker doesn't mean it delivered the step. An
                 // interruption must leave the sequence on the unfinished part.
@@ -391,7 +447,7 @@ impl App {
                 }
                 if !self.shortcuts.queue.0.is_empty() {
                     let links = self.global_links().to_vec();
-                    if let Some(r) = self.shortcuts.queue.pop(Instant::now(), &links) {
+                    if let Some(r) = self.shortcuts.queue.pop(PressTime::now(), &links) {
                         self.start_item(r, Some(&s.target));
                     }
                 }
@@ -404,6 +460,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_binds_report_the_saved_method_and_actual_shortcut_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        app.library.macros = vec![Sequence {
+            name: "Side".into(),
+            steps: vec![Step::Down(4), Step::Up(4)],
+        }];
+        let revision = app.revisions()["Side"];
+        let make = |usage, enabled, method| Link {
+            chord: Chord { usage, mods: 0 },
+            enabled,
+            action: Destination::Macro {
+                name: "Side".into(),
+                revision,
+                method,
+            },
+        };
+        let first = make(104, false, Playback::Multiple(3));
+        let other = make(105, true, Playback::Queue);
+        assert!(app.save_global_links(vec![first.clone(), other.clone()]));
+        app.shortcuts
+            .registry
+            .errors
+            .insert(other.chord, "Busy".into());
+        let list = |app: &App| app.macro_shortcut_labels("Side").collect::<Vec<_>>();
+        let labels = list(&app);
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].0, first.chord.binding());
+        assert_eq!(labels[0].1, "Disabled · F13 · Play 3×");
+        assert_eq!(labels[1].0, other.chord.binding());
+        assert_eq!(labels[1].1, "Unregistered · F14 · Queue");
+        assert_eq!(app.macro_shortcut_labels("Unknown").count(), 0);
+        app.library.macros[0].steps = vec![Step::Down(5), Step::Up(5)];
+        app.macro_library_changed();
+        assert_eq!(list(&app)[1].1, "Review · F14 · Queue");
+    }
+
     #[test]
     fn an_enabled_link_alone_cannot_keep_a_lost_trigger_active() {
         let key = Chord {
@@ -453,7 +548,7 @@ mod tests {
             });
             if method == Playback::Queue {
                 assert!(app.shortcuts.queue.push(
-                    Instant::now(),
+                    PressTime::now(),
                     Request {
                         key,
                         devices: Default::default(),
@@ -528,7 +623,9 @@ mod tests {
             assert!(app.shortcuts.enqueue(trigger.clone()));
         }
         app.shortcuts.waiting.push_back(Waiting {
-            at: Instant::now(),
+            at: PressTime::now(),
+            #[cfg(any(windows, target_os = "linux"))]
+            media_owner: None,
             link: Link {
                 chord: key,
                 enabled: true,
@@ -547,7 +644,7 @@ mod tests {
     #[test]
     fn order_repeated_taps_and_cancel_on_edit_or_expiry() {
         let mut q = Queue::default();
-        let now = Instant::now();
+        let now = PressTime::now();
         let links = [104, 105].map(|usage| Link {
             chord: Chord { usage, mods: 0 },
             enabled: true,
@@ -577,7 +674,11 @@ mod tests {
             assert!(q.push(now, entry(105)));
         }
         assert!(!q.push(now, entry(105)));
-        assert!(q.pop(now + Duration::from_secs(120), &links).is_none() && q.0.is_empty());
+        assert!(
+            q.pop((now.instant() + Duration::from_secs(120)).into(), &links)
+                .is_none()
+                && q.0.is_empty()
+        );
     }
     #[test]
     fn each_queued_switch_keeps_the_connection_from_its_own_press() {
@@ -612,24 +713,26 @@ mod tests {
         }];
         app.hardware.connected.push(model);
         let mut queue = Queue::default();
-        let now = Instant::now();
         for arrival in [1, 2] {
             app.hardware
                 .arrivals
                 .insert(model, Unit::new(model, b"mouse", arrival));
+            app.refresh_shortcut_inputs();
+            let now = Instant::now() + Duration::from_millis(1);
             assert!(queue.push(
-                now,
+                now.into(),
                 Request {
                     key,
                     name: name.clone(),
                     revision,
                     method,
-                    devices: app.macro_devices(&name)
+                    devices: app.macro_devices(&name, now)
                 }
             ));
         }
-        let first = queue.pop(now, &links).unwrap();
-        let second = queue.pop(now, &links).unwrap();
+        let now = Instant::now() + Duration::from_millis(1);
+        let first = queue.pop(now.into(), &links).unwrap();
+        let second = queue.pop(now.into(), &links).unwrap();
         assert!(!first.devices.accepts(&app, output));
         assert!(second.devices.accepts(&app, output));
         // A simultaneous second connection of this model is ambiguous, even
@@ -639,11 +742,11 @@ mod tests {
             .arrivals
             .insert(0x00a8, Unit::new(0x00a8, b"receiver", 1));
         assert!(!second.devices.accepts(&app, output));
-        let ambiguous = app.macro_devices(&name);
+        let ambiguous = app.macro_devices(&name, now);
         app.hardware.connected.pop();
         assert!(!ambiguous.accepts(&app, output));
         app.hardware.arrivals.clear();
-        assert!(!app.macro_devices(&name).accepts(&app, output));
+        assert!(!app.macro_devices(&name, now).accepts(&app, output));
     }
 
     #[test]
@@ -662,7 +765,7 @@ mod tests {
         });
         for usage in [105, 106] {
             assert!(state.queue.push(
-                Instant::now(),
+                PressTime::now(),
                 Request {
                     key: Chord { usage, mods: 0 },
                     devices: Default::default(),
@@ -700,7 +803,7 @@ mod tests {
             kind: ResultKind::Active,
         });
         assert!(app.shortcuts.queue.push(
-            Instant::now(),
+            PressTime::now(),
             Request {
                 key: other,
                 devices: Default::default(),
@@ -710,7 +813,9 @@ mod tests {
             }
         ));
         app.shortcuts.waiting.push_back(Waiting {
-            at: Instant::now(),
+            at: PressTime::now(),
+            #[cfg(any(windows, target_os = "linux"))]
+            media_owner: None,
             link: Link {
                 chord: Chord {
                     usage: 106,
@@ -769,7 +874,7 @@ mod tests {
             kind: ResultKind::Active,
         });
         assert!(app.shortcuts.queue.push(
-            Instant::now(),
+            PressTime::now(),
             Request {
                 key,
                 devices: Default::default(),

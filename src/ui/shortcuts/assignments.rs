@@ -4,6 +4,7 @@
 use super::*;
 use crate::ui::assignment::Extra;
 use eframe::egui;
+mod pickers;
 mod scroll;
 mod slider;
 pub(super) use scroll::PendingScroll;
@@ -187,7 +188,7 @@ fn single_key(steps: &[Step], method: Playback, links: &[Link]) -> Option<Bindin
     };
     if method != Playback::Once
         || key != up
-        || !matches!(key, 4..=40 | 42..=56 | 58..=69 | 73..=82 | 84..=99 | 104..=115)
+        || !crate::game_keys::assignments::ordinary_key(key)
         || links.iter().any(|l| l.chord.usage == key)
     {
         return None;
@@ -342,6 +343,12 @@ impl App {
     }
     pub(super) fn shortcut_title(&self, a: &Destination) -> String {
         match a {
+            Destination::Local(target) => local::title(
+                target,
+                self.game_links().iter().find_map(|(id, game)| {
+                    (game.shortcut_id() == Some(target.program)).then(|| game.title(id))
+                }),
+            ),
             Destination::Profile { model, slot, scene } => {
                 let name = if *model == WIRED {
                     self.library.onboard.get(&slot.id)
@@ -362,6 +369,8 @@ impl App {
             Destination::Mic(action) => tr(action.name()).into(),
             Destination::Speakers(action) => self.sound_title(*action),
             Destination::Mixer(id) => self.mixer_shortcut_name(*id),
+            Destination::NextPad { blade } => pad::title(*blade),
+            Destination::CameraView(a) => camera::title(a),
             Destination::AudioEq(a) => format!(
                 "{} · {}",
                 games::device_name(a.target.pid),
@@ -388,6 +397,7 @@ impl App {
             Destination::Room(choice) => choice.label(),
             Destination::Lighting { name, .. } => trf!("Lighting · {0}", name),
             Destination::Hypershift { pid } => shift_title(*pid),
+            Destination::LocalKeymap { pid, action } => local_map_title(*pid, *action),
             Destination::Keymap { action, .. } => notice(action.label()),
             Destination::Macro { name, .. } => name.clone(),
             Destination::Launch(a) => a.label(),
@@ -538,8 +548,82 @@ impl App {
         }
         buttons
     }
+    fn dedicated_fly_buttons(
+        &self,
+        p: &crate::catalog::Product,
+        sensor: Sensor,
+        chord: Chord,
+    ) -> Vec<String> {
+        if self.sensitivity_scope(sensor).is_none() {
+            return Vec::new();
+        }
+        p.layout()
+            .buttons
+            .iter()
+            .flat_map(|input| {
+                let id = crate::catalog::buttons::mouse_id(p, &input.input, &input.view);
+                [false, true].into_iter().filter_map(move |shift| {
+                    let key = u16::from(id?) + 256 * u16::from(shift);
+                    let binding = Binding::from_report(self.snap.bindings.get(&key)?)?;
+                    (binding == chord.binding()).then(|| {
+                        let name = crate::i18n::input_caption(&input.label);
+                        if shift {
+                            format!("{name} (Hypershift)")
+                        } else {
+                            name
+                        }
+                    })
+                })
+            })
+            .collect()
+    }
+
+    fn fly_sensor(&self, p: &crate::catalog::Product) -> Option<Sensor> {
+        if p.dedicated() {
+            let sensor = Sensor::new(self.pid)?;
+            if p.model == sensor.model && Self::dedicated_fly_available(sensor.pid) {
+                return Some(sensor);
+            }
+            return None;
+        }
+        Sensor::new(p.pid)
+    }
+
+    /// The dedicated editor can reuse an explicitly configured global
+    /// shortcut. Do not publish a new wheel link before a hardware write.
+    pub(in crate::ui) fn dedicated_fly_bindings(&self, key: u16) -> Vec<(String, Binding)> {
+        if !Self::dedicated_fly_available(self.pid)
+            || !route(self.pid).model.has_key(key as u8)
+            || matches!(key as u8, 1 | 9 | 10)
+            || !assignment::mouse_kind(key, ActionKind::Shortcut)
+        {
+            return Vec::new();
+        }
+        let Some(sensor) = Sensor::new(self.pid) else {
+            return Vec::new();
+        };
+        // The global shortcut can outlive this profile's opt-out. Offering
+        // it here would put a plain function key on the mouse with no action.
+        if !sensitivity::fly_enabled(self, sensor.model) {
+            return Vec::new();
+        }
+        self.global_links()
+            .iter()
+            .filter(|link| {
+                link.enabled
+                    && link.action
+                        == (Destination::Sensitivity {
+                            model: sensor.model,
+                            action: Adjustment::OnTheFly,
+                        })
+                    && sensitivity::can_bind(&link.action, link.chord)
+            })
+            .map(|link| (link.chord.label(), link.chord.binding()))
+            .collect()
+    }
+
     pub(in crate::ui) fn software_fly_card(&mut self, ui: &mut Ui, p: &crate::catalog::Product) {
-        let Some(sensor) = Sensor::new(p.pid) else {
+        let Some(sensor) = self.fly_sensor(p) else {
             return;
         };
         let Some(field) = crate::panels::sensitivity(sensor.model) else {
@@ -549,11 +633,11 @@ impl App {
             ui.spacing_mut().item_spacing.y = 4.;
             let enabled = sensitivity::fly_enabled(self, p.model);
             let mut requested = enabled;
-            ui.horizontal_wrapped(|ui| {
+            crate::ui::style::header_row(ui, |ui| {
                 ui.add_enabled_ui(self.scene_ready(), |ui| {
                     field_switch(ui, &mut requested, tr("ON-THE-FLY SENSITIVITY"));
                 });
-                crate::ui::style::FeatureDisclosure::fly().show(ui);
+                crate::ui::style::FeatureDisclosure::fly().show_inline(ui);
             });
             if requested != enabled {
                 let mut next = self.library.clone();
@@ -567,7 +651,8 @@ impl App {
                 }
             }
             let enabled = sensitivity::fly_enabled(self, p.model);
-            let mappable = p.layout().buttons.iter().any(|b| {
+            let dedicated = p.dedicated();
+            let mappable = dedicated || p.layout().buttons.iter().any(|b| {
                 crate::catalog::buttons::physical(p, &b.input, &b.view).is_some()
                     && App::wheel_button_input(p, b, false)
             });
@@ -586,7 +671,7 @@ impl App {
             ui.label(tr("DPI step"));
             let current = sensitivity::fly_step(self, p.model);
             let steps = sensitivity::fly_steps(p.model);
-            let choice = ui.add_enabled_ui(enabled && !self.fly_controls_pid(p.pid), |ui| {
+            let choice = ui.add_enabled_ui(enabled && !self.fly_controls_pid(sensor.pid), |ui| {
                 crate::ui::hardware::numeric_choices(ui, &steps, 500, Some(current as u16), "DPI")
             }).inner;
             if let Some(step) = choice {
@@ -598,31 +683,29 @@ impl App {
                 self.update_library(next);
             }
             ui.add_space(8.);
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(4)
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let range = trf!("{0}–{1} DPI", field.min, field.max);
-                    let width = ui.available_width();
-                    let title = tr("Live sensitivity");
-                    let measure = |text: &str| ui.painter().layout_no_wrap(
-                        text.to_owned(), egui::FontId::proportional(14.), ui.visuals().text_color(),
-                    ).size().x;
-                    if measure(title) + measure(&range) + 24. <= width {
-                        ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(title);
-                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                caption(ui, range);
-                            });
-                        });
-                    } else {
+            // Keep the live row on the card's own background and inset,
+            // so its shared catalog rail aligns with the main DPI rail.
+            ui.scope(|ui| {
+                ui.set_min_width(ui.available_width());
+                let range = trf!("{0}–{1} DPI", field.min, field.max);
+                let width = ui.available_width();
+                let title = tr("Live sensitivity");
+                let measure = |text: &str| ui.painter().layout_no_wrap(
+                    text.to_owned(), egui::FontId::proportional(14.), ui.visuals().text_color(),
+                ).size().x;
+                if measure(title) + measure(&range) + 24. <= width {
+                    ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(title);
-                        caption(ui, range);
-                    }
-                    self.software_fly_live_row(ui, p, true);
-                });
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            caption(ui, range);
+                        });
+                    });
+                } else {
+                    ui.label(title);
+                    caption(ui, range);
+                }
+                self.software_fly_live_row(ui, p, true);
+            });
             ui.add_space(10.);
             ui.separator();
             ui.add_space(8.);
@@ -633,7 +716,11 @@ impl App {
             let has_shortcut = !links.is_empty();
             let mut assigned = false;
             for link in links {
-                let buttons = self.saved_shortcut_buttons(p, link.chord);
+                let buttons = if dedicated {
+                    self.dedicated_fly_buttons(p, sensor, link.chord)
+                } else {
+                    self.saved_shortcut_buttons(p, link.chord)
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Shortcut"));
                     ui.label(RichText::new(link.chord.label()).color(GREEN));
@@ -651,7 +738,12 @@ impl App {
                     ui.colored_label(Color32::LIGHT_RED, notice(error));
                 }
             }
-            if !assigned && !mappable {
+            if dedicated && !has_shortcut {
+                if ui.link(tr("Edit app shortcuts")).clicked() {
+                    self.go(Screen::Shortcuts);
+                }
+                caption(ui, tr(sensitivity::HOLD_KEY));
+            } else if !assigned && !mappable {
                 caption(ui, tr("This mouse has no verified button mapping. Use a function key in App Shortcuts."));
             } else if !assigned {
                 ui.add_space(8.);
@@ -674,7 +766,7 @@ impl App {
         p: &crate::catalog::Product,
         stage_row: bool,
     ) {
-        let Some(sensor) = Sensor::new(p.pid) else {
+        let Some(sensor) = self.fly_sensor(p) else {
             return;
         };
         let Some(field) = crate::panels::sensitivity(sensor.model) else {
@@ -689,7 +781,7 @@ impl App {
             && live.is_some()
             && !separate
             && self.scene_ready()
-            && !self.fly_controls_pid(p.pid);
+            && !self.fly_controls_pid(sensor.pid);
         let before = live.map(|v| v[0]).unwrap_or(field.min as u16);
         // Invalidate a drag and its commit when either identity changes,
         // including a slot replaced with another profile at the same DPI.
@@ -703,8 +795,8 @@ impl App {
                 s.key.as_ref().map(|k| (&k.label, k.identity)),
             )
         });
-        let id = ui.id().with(("fly-live-dpi", p.pid, identity, live));
-        if let Some(dpi) = slider::live_dpi(ui, id, field, before, ready, stage_row)
+        let id = ui.id().with(("fly-live-dpi", sensor.pid, identity, live));
+        if let Some(dpi) = slider::live_dpi(ui, id, field, before, ready, live.is_some(), stage_row)
             && let Some(scope) = scope.as_ref()
             && let Some(request) = self.fly_manual(p, scope, [before; 2], [dpi; 2])
         {
@@ -714,7 +806,8 @@ impl App {
             caption(ui, format!("X {x} DPI · Y {y} DPI"));
         } else if live.is_none() || scope.is_none() {
             caption(ui, tr("Read controls on the same mouse first"));
-            if enabled
+            if !p.dedicated()
+                && enabled
                 && self.hardware.selected == Some(p.pid)
                 && self.hardware.connected.contains(&p.pid)
                 && ui.is_enabled()
@@ -729,6 +822,17 @@ impl App {
         }
     }
     fn fly_live(&self, p: &crate::catalog::Product) -> Option<[u16; 2]> {
+        if p.dedicated() {
+            let sensor = self.fly_sensor(p)?;
+            self.sensitivity_scope(sensor)?;
+            let field = crate::panels::sensitivity(sensor.model)?;
+            return self
+                .snap
+                .dpi
+                .iter()
+                .all(|dpi| (field.min..=field.max).contains(&i32::from(*dpi)))
+                .then_some(self.snap.dpi);
+        }
         if self.hardware.selected != Some(p.pid) || self.catalog_preview(p.pid) {
             return None;
         }
@@ -748,10 +852,10 @@ impl App {
         old: [u16; 2],
         target: [u16; 2],
     ) -> Option<crate::catalog::sensitivity::Request> {
-        let sensor = Sensor::new(p.pid)?;
+        let sensor = self.fly_sensor(p)?;
         if !self.scene_ready()
             || !sensitivity::fly_enabled(self, p.model)
-            || self.fly_controls_pid(p.pid)
+            || self.fly_controls_pid(sensor.pid)
             || self.fly_live(p) != Some(old)
             || old[0] != old[1]
             || self.sensitivity_scope(sensor).as_ref() != Some(scope)
@@ -992,119 +1096,12 @@ impl App {
             match panel {
                 Extra::DesktopMacro => {
                     chosen = self.desktop_macro_picker(ui);
-                    if !local
-                        && chosen.is_none()
-                        && self.trigger_can_hold()
-                        && (self.page != Screen::Product || self.catalog_key_allowed())
-                        && let Some(name) = self.shortcuts.inline.sequence.as_deref()
-                        && self.revisions().contains_key(name)
-                        && let Some(seq) = self.library.macros.iter().find(|s| s.name == name)
-                        && let Some(single) = single_key(
-                            &seq.steps,
-                            self.shortcuts.inline.method,
-                            self.global_links(),
-                        )
-                    {
-                        let key = crate::bindings::key_name(single.value as u8);
-                        ui.separator();
-                        caption(
-                            ui,
-                            tr(
-                                "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.",
-                            ),
-                        );
-                        if ui
-                            .button(trf!("Use keyboard function · {0}", key))
-                            .clicked()
-                        {
-                            binding = Some(single);
-                        }
+                    if !local && chosen.is_none() {
+                        binding = self.single_key_alternative(ui);
                     }
                 }
                 Extra::Profiles => {
-                    let targets = self
-                        .stored_choices()
-                        .into_iter()
-                        .filter(|s| s.model == model)
-                        .collect::<Vec<_>>();
-                    let native = !local
-                        && crate::catalog::onboard::MODELS
-                            .get(&model)
-                            .is_some_and(|s| s.slots > 1 && s.navigation.contains('S'));
-                    if targets.is_empty() {
-                        caption(
-                            ui,
-                            tr("Store profiles on the device to choose one by name."),
-                        );
-                    } else {
-                        let actions = self.destinations();
-                        let draft = &mut self.shortcuts.inline;
-                        let selected = targets.iter().find(|s| {
-                            draft
-                                .slot
-                                .as_ref()
-                                .is_some_and(|slot| slot.matches(&s.slot))
-                        });
-                        ComboBox::from_id_salt("profile-target")
-                            .width(ui.available_width())
-                            .truncate()
-                            .selected_text(
-                                selected.map_or(tr("Choose a profile"), |s| s.name.as_str()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for dest in &targets {
-                                    let title = trf!("{0} · Slot {1}", dest.name, dest.slot.id);
-                                    ui.selectable_value(
-                                        &mut draft.slot,
-                                        Some(dest.slot.clone()),
-                                        title,
-                                    );
-                                }
-                            });
-                        with_lighting(ui, &mut draft.scene, &actions);
-                        let hardware = native && draft.scene.is_none();
-                        if hardware {
-                            caption(
-                                ui,
-                                tr("This device can switch to the slot with UnSynapsed closed."),
-                            );
-                        } else {
-                            caption(
-                                ui,
-                                tr("UnSynapsed must be running to activate this shortcut."),
-                            );
-                        }
-                        let selected = targets.iter().find(|s| {
-                            draft
-                                .slot
-                                .as_ref()
-                                .is_some_and(|slot| slot.matches(&s.slot))
-                        });
-                        let light_ok = draft.scene.as_ref().is_none_or(|(output, title)| {
-                            actions.iter().any(|(d, _)| {
-                                matches!(
-                                    d,
-                                    Destination::Lighting { target, name }
-                                        if target == output && name == title
-                                )
-                            })
-                        });
-                        if primary(ui, tr("Use profile"), light_ok && selected.is_some())
-                            && let Some(target) = selected
-                        {
-                            if hardware {
-                                let mut b = Binding::new(ActionKind::ProfileSlot);
-                                b.value = target.slot.id.into();
-                                binding = Some(b);
-                            } else {
-                                chosen = Some(Destination::Profile {
-                                    model,
-                                    slot: target.slot.clone(),
-                                    scene: draft.scene.clone(),
-                                });
-                            }
-                        }
-                    }
+                    (chosen, binding) = self.profile_assignment_picker(ui, local, model);
                 }
                 Extra::App => {
                     let linked = self.preferred_application(model);
@@ -1128,26 +1125,7 @@ impl App {
                 Extra::Audio => {
                     chosen = self.sound_picker(ui, current);
                 }
-                Extra::GlobalBrightness => {
-                    caption(
-                        ui,
-                        tr(
-                            "Adjust all available Chroma outputs. Each turn changes live brightness by 1%. Saved profiles stay unchanged.",
-                        ),
-                    );
-                    let available = !self.brightness_targets().is_empty();
-                    if !available {
-                        caption(ui, tr("Connect a supported lighting device first."));
-                    }
-                    for action in backlight::Action::ALL {
-                        if ui
-                            .add_enabled(available, Button::new(brightness::label(action)))
-                            .clicked()
-                        {
-                            chosen = Some(Destination::GlobalBrightness(action));
-                        }
-                    }
-                }
+                Extra::GlobalBrightness => chosen = self.global_brightness_picker(ui),
                 Extra::Brightness => {
                     for action in backlight::Action::ALL {
                         if ui.button(tr(action.name())).clicked() {
@@ -1155,26 +1133,7 @@ impl App {
                         }
                     }
                 }
-                Extra::Text => {
-                    if let Some(mut block) = self.shortcuts.inline.block.take() {
-                        block.editor(ui);
-                        let conflict = self
-                            .global_links()
-                            .iter()
-                            .any(|l| l.enabled && l.chord == playback::PASTE);
-                        if conflict {
-                            caption(
-                                ui,
-                                tr("Remove the shortcut assigned to Paste in App Shortcuts first."),
-                            );
-                        }
-                        if primary(ui, tr("Use text"), block.valid() && !conflict) {
-                            chosen = Some(Destination::Text(block));
-                        } else {
-                            self.shortcuts.inline.block = Some(block);
-                        }
-                    }
-                }
+                Extra::Text => chosen = self.text_assignment_picker(ui),
                 Extra::Launch => {
                     if let Some(target) = launch::choose(ui, &mut self.shortcuts.inline.picker) {
                         chosen = Some(Destination::Launch(target));
@@ -1182,97 +1141,10 @@ impl App {
                         self.reset_assignment_link();
                     }
                 }
-                Extra::Keymap => {
-                    let previous = self
-                        .shortcuts
-                        .inline
-                        .previous
-                        .as_ref()
-                        .or_else(|| {
-                            self.global_links()
-                                .iter()
-                                .find(|l| l.chord.binding() == *current)
-                        })
-                        .map(|l| l.action.clone());
-                    let profile = self
-                        .library
-                        .products
-                        .get(&crate::catalog::onboard::joystick::PID);
-                    chosen = self
-                        .shortcuts
-                        .inline
-                        .maps
-                        .show(ui, profile, previous.as_ref());
-                }
+                Extra::Keymap => chosen = self.keymap_assignment_picker(ui, current),
+                Extra::Sensitivity => chosen = self.sensitivity_assignment_picker(ui, model),
                 Extra::Devices | Extra::Lighting => {
-                    caption(ui, tr("Choose an action. UnSynapsed must be running."));
-                    let mut found = false;
-                    for (action, title) in
-                        self.destinations()
-                            .into_iter()
-                            .filter(|(action, _)| match panel {
-                                Extra::Lighting => matches!(
-                                    action,
-                                    Destination::Lighting { .. } | Destination::Room(_)
-                                ),
-                                // New mouse-wheel triggers are created only
-                                // from a held mouse button. Explicit global
-                                // shortcuts remain available below.
-                                _ => {
-                                    (!matches!(action, Destination::Hypershift { .. })
-                                        || self.trigger_can_hold())
-                                        && !matches!(action, Destination::Macro { .. })
-                                        && action.wheel_model().is_none()
-                                }
-                            })
-                    {
-                        found = true;
-                        if ui.button(title).clicked() {
-                            chosen = Some(action);
-                        }
-                    }
-                    if matches!(panel, Extra::Devices) {
-                        // Mouse Button 6 is offered by Mouse Function only. That
-                        // picker checks the input route and reuses this model's
-                        // trigger without exposing it on unrelated devices.
-                        let mut available = self
-                            .global_links()
-                            .iter()
-                            .filter(|l| {
-                                l.enabled
-                                    && !l.mouse6()
-                                    && (!matches!(l.action, Destination::Hypershift { .. })
-                                        || self.trigger_can_hold())
-                                    && !matches!(l.action, Destination::WheelButton(_))
-                                    && !self.shortcuts.registry.errors.contains_key(&l.chord)
-                            })
-                            .peekable();
-                        if available.peek().is_some() {
-                            ui.separator();
-                            heading(ui, tr("APP SHORTCUTS"));
-                        }
-                        for l in available {
-                            let title = self.shortcut_title(&l.action);
-                            found = true;
-                            if ui
-                                .button(format!("{title} · {}", l.chord.label()))
-                                .clicked()
-                            {
-                                binding = Some(l.chord.binding());
-                            }
-                        }
-                    }
-                    if !found {
-                        caption(
-                            ui,
-                            match panel {
-                                Extra::Lighting => tr("Save a lighting scene first."),
-                                _ => tr(
-                                    "Connect a device with a stored profile, or save a lighting scene.",
-                                ),
-                            },
-                        );
-                    }
+                    (chosen, binding) = self.device_assignment_picker(ui, panel, model);
                 }
             }
         }
@@ -1327,33 +1199,12 @@ impl App {
         if hide_clutch || hide_fly {
             // The ordinary assignment drawer must not grow a second editor.
             // Keep real registration errors and the existing Save transaction.
-            if hide_fly {
-                caption(ui, tr("Hold a button and scroll to adjust DPI."));
-                caption(ui, tr(sensitivity::WHEEL_SCOPE));
-            }
-            if let Some(link) = &self.shortcuts.inline.link {
-                caption(ui, self.save_hint(link.chord, hide_fly));
-            } else {
-                caption(
-                    ui,
-                    format!(
-                        "{} · {}",
-                        tr("Shortcut"),
-                        crate::bindings::key_name(shown.value as u8)
-                    ),
-                );
-                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
-            }
-            if let Some(error) = self.shortcuts.inline.error.as_ref().or_else(|| {
-                self.button_link(binding.as_ref().unwrap_or(current))
-                    .and_then(|l| self.shortcuts.registry.errors.get(&l.chord))
-            }) {
-                ui.colored_label(Color32::LIGHT_RED, notice(error));
-            }
+            self.sensitivity_shortcut_hint(ui, shown, hide_fly);
             return binding;
         }
         if let Some(l) = &self.shortcuts.inline.link {
             ui.colored_label(GREEN, self.shortcut_title(&l.action));
+            self.shortcut_output_preview(ui, l);
             #[cfg(target_os = "linux")]
             if crate::hotkeys::wayland::session()
                 && !self.shortcuts.inline.waiting_for_button
@@ -1388,76 +1239,118 @@ impl App {
                     }
                 }
             }
-            if let Destination::Launch(a) = &l.action {
-                ui.add(Label::new(a.display()).wrap());
-            }
-            if l.mouse6() {
-                caption(ui,self.usb_hint(l.chord).unwrap_or_else(|| trf!(
-                        "Save reserves {0} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
-                        l.chord.label()
-                    )));
-                #[cfg(target_os = "macos")]
-                caption(
-                    ui,
-                    tr(
-                        "Allow Accessibility and Input Monitoring in macOS settings. Games that read only hardware events may ignore it.",
-                    ),
-                );
-                #[cfg(target_os = "linux")]
-                caption(
-                    ui,
-                    if crate::hotkeys::wayland::session() {
-                        tr(
-                            "Wayland sends the Forward button. Games that read only hardware events may ignore it.",
-                        )
-                    } else {
-                        tr(
-                            "X11 reports this as button 10. Games that read only hardware events may ignore it.",
-                        )
-                    },
-                );
-            } else {
-                let verify_mouse = self.page == Screen::Product
-                    && matches!(l.action, Destination::HorizontalScroll { .. })
-                    && PRODUCTS.get(&model).is_some_and(|p| p.family == "Mouse");
-                caption(ui, self.save_hint(l.chord, verify_mouse));
-            }
+            self.proposed_shortcut_hint(ui, model, l);
         } else if let Some(key) = mouse6_conflict(
             self.global_links(),
-            binding.as_ref().unwrap_or(current),
+            shown,
             self.shortcuts.inline.mouse6_target,
         ) {
             ui.colored_label(Color32::LIGHT_RED, reserved_message(key));
-        } else if let Some(link) = self.button_link(binding.as_ref().unwrap_or(current)) {
-            let title = self.shortcut_title(&link.action);
-            if matches!(link.action, Destination::Hypershift { .. }) {
-                caption(
-                    ui,
-                    tr(
-                        "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
-                    ),
-                );
-            }
-            caption(
-                ui,
-                trf!("App shortcut · {0} · {1}", link.chord.label(), title),
-            );
-            if let Destination::Launch(action) = &link.action {
-                ui.add(Label::new(action.display()).wrap());
-                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
-            }
-            if link.mouse6() {
-                caption(ui,self.usb_hint(link.chord).unwrap_or_else(||tr("All modifiers work with this trigger on any keyboard. Keep UnSynapsed running.").to_owned()));
-            }
-            if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
-                ui.colored_label(Color32::LIGHT_RED, notice(error));
-            }
+        } else if let Some(link) = self.button_link(shown) {
+            self.saved_shortcut_hint(ui, link);
         }
         if let Some(e) = &self.shortcuts.inline.error {
             ui.colored_label(Color32::LIGHT_RED, notice(e));
         }
         binding
     }
+
+    fn sensitivity_shortcut_hint(&self, ui: &mut Ui, shown: &Binding, hide_fly: bool) {
+        if hide_fly {
+            caption(ui, tr("Hold a button and scroll to adjust DPI."));
+            caption(ui, tr(sensitivity::WHEEL_SCOPE));
+        }
+        if let Some(link) = &self.shortcuts.inline.link {
+            caption(ui, self.save_hint(link.chord, hide_fly));
+        } else {
+            caption(
+                ui,
+                format!(
+                    "{} · {}",
+                    tr("Shortcut"),
+                    crate::bindings::key_name(shown.value as u8)
+                ),
+            );
+            caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
+        }
+        if let Some(error) = self.shortcuts.inline.error.as_ref().or_else(|| {
+            self.button_link(shown)
+                .and_then(|l| self.shortcuts.registry.errors.get(&l.chord))
+        }) {
+            ui.colored_label(Color32::LIGHT_RED, notice(error));
+        }
+    }
+
+    fn proposed_shortcut_hint(&self, ui: &mut Ui, model: u16, link: &Link) {
+        if let Destination::Launch(a) = &link.action {
+            ui.add(Label::new(a.display()).wrap());
+        }
+        if link.mouse6() {
+            let hint = self.usb_hint(link.chord).unwrap_or_else(|| {
+                trf!(
+                    "Save reserves {0} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
+                    link.chord.label()
+                )
+            });
+            caption(ui, hint);
+            #[cfg(target_os = "macos")]
+            caption(
+                ui,
+                tr(
+                    "Allow Accessibility and Input Monitoring in macOS settings. Games that read only hardware events may ignore it.",
+                ),
+            );
+            #[cfg(target_os = "linux")]
+            caption(
+                ui,
+                if crate::hotkeys::wayland::session() {
+                    tr(
+                        "Wayland sends the Forward button. Games that read only hardware events may ignore it.",
+                    )
+                } else {
+                    tr(
+                        "X11 reports this as button 10. Games that read only hardware events may ignore it.",
+                    )
+                },
+            );
+        } else {
+            let verify_mouse = self.page == Screen::Product
+                && matches!(link.action, Destination::HorizontalScroll { .. })
+                && PRODUCTS.get(&model).is_some_and(|p| p.family == "Mouse");
+            caption(ui, self.save_hint(link.chord, verify_mouse));
+        }
+    }
+
+    fn saved_shortcut_hint(&self, ui: &mut Ui, link: &Link) {
+        let title = self.shortcut_title(&link.action);
+        if matches!(link.action, Destination::Hypershift { .. }) {
+            caption(
+                ui,
+                tr(
+                    "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
+                ),
+            );
+        }
+        caption(
+            ui,
+            trf!("App shortcut · {0} · {1}", link.chord.label(), title),
+        );
+        if let Destination::Launch(action) = &link.action {
+            ui.add(Label::new(action.display()).wrap());
+            caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
+        }
+        if link.mouse6() {
+            let hint = self.usb_hint(link.chord).unwrap_or_else(|| {
+                tr("All modifiers work with this trigger on any keyboard. Keep UnSynapsed running.")
+                    .to_owned()
+            });
+            caption(ui, hint);
+        }
+        if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
+            ui.colored_label(Color32::LIGHT_RED, notice(error));
+        }
+    }
+
     pub(in crate::ui) fn desktop_method(&self, binding: &Binding) -> Option<Playback> {
         self.global_links().iter().find_map(|l| {
             if let Destination::Macro { method, .. } = l.action
@@ -1623,11 +1516,9 @@ impl App {
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session() {
             caption(ui, tr(crate::hotkeys::wayland::NOTICE));
-        } else {
-            caption(
-                ui,
-                tr("Unicode text replaces the clipboard and pastes with Ctrl+V."),
-            );
+        }
+        if self.macro_uses_text(&name) {
+            caption(ui, text_route(true));
         }
         if ui.link(tr("Configure Macros")).clicked() {
             self.configure_macro(Some(name));
@@ -1700,6 +1591,12 @@ impl App {
                 .is_some_and(|kind| self.shortcuts.registry.approved(link.chord, kind))
         {
             self.info("Approve the suggested Wayland shortcut before saving.");
+            return None;
+        }
+        if let Destination::Local(local) = &link.action
+            && let Err(e) = self.check_local_profile(local, Some(link.chord))
+        {
+            self.info(format!("{e:#}"));
             return None;
         }
         if let Destination::Macro { name, revision, .. } = &link.action
@@ -1927,6 +1824,129 @@ mod tests {
         }
         assert!(app.global_links().is_empty());
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn dedicated_fly_uses_verified_route_snapshot_and_existing_shortcut() {
+        use crate::catalog::units::Unit;
+        use crate::product::Preference;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        let p = &PRODUCTS[&WIRED];
+        let chord = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let link = Link {
+            enabled: true,
+            chord,
+            action: Destination::Sensitivity {
+                model: WIRED,
+                action: Adjustment::OnTheFly,
+            },
+        };
+        let profiles = app.library.products.entry(WIRED).or_default();
+        profiles
+            .preferences
+            .entry(profiles.selected.clone())
+            .or_default()
+            .insert(sensitivity::FLY_ENABLED.into(), Preference::Toggle(true));
+        assert!(app.save_global_links(vec![link]));
+        for route in ROUTES {
+            assert!(App::dedicated_fly_available(route.id));
+            app.pid = route.id;
+            app.online = true;
+            app.p.name = "On mouse".into();
+            app.snap.slot = 1;
+            app.snap.dpi = [800; 2];
+            app.hardware.arrivals.clear();
+            app.hardware
+                .arrivals
+                .insert(route.id, Unit::new(route.id, b"mouse", 1));
+            let sensor = Sensor::new(route.id).unwrap();
+            assert_eq!(app.fly_sensor(p), Some(sensor));
+            assert_eq!(app.fly_live(p), Some([800; 2]));
+            let scope = app.sensitivity_scope(sensor).unwrap();
+            let request = app.fly_manual(p, &scope, [800; 2], [1200; 2]).unwrap();
+            assert_eq!(request.sensor, sensor);
+            assert_eq!(request.expected, Some(1));
+            assert_eq!(request.expected_key, app.snap.active_key());
+            assert!(
+                app.dedicated_fly_bindings(4)
+                    .iter()
+                    .any(|(_, b)| *b == chord.binding())
+            );
+            assert!(app.dedicated_fly_bindings(1).is_empty());
+            assert!(app.dedicated_fly_bindings(9).is_empty());
+            app.snap.dpi = [900; 2];
+            assert!(app.fly_manual(p, &scope, [800; 2], [1200; 2]).is_none());
+            app.snap.dpi = [800; 2];
+            app.hardware
+                .arrivals
+                .insert(route.id, Unit::new(route.id, b"mouse", 2));
+            assert!(app.fly_manual(p, &scope, [800; 2], [1200; 2]).is_none());
+            app.online = false;
+            assert!(app.fly_live(p).is_none());
+            assert!(app.pending.is_none());
+        }
+        assert!(!App::dedicated_fly_available(0x2b3));
+        app.pid = WIRED;
+        app.online = true;
+        let profiles = app.library.products.get_mut(&WIRED).unwrap();
+        profiles
+            .preferences
+            .get_mut(&profiles.selected)
+            .unwrap()
+            .insert(sensitivity::FLY_ENABLED.into(), Preference::Toggle(false));
+        assert!(app.dedicated_fly_bindings(4).is_empty());
+        assert_eq!(app.global_links().len(), 1);
+    }
+
+    #[test]
+    fn fly_disclosure_wraps_before_the_card_help_button_in_all_languages() {
+        let old = Language::current();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        crate::ui::configure_fonts(&ctx);
+        for scale in [1., 1.5] {
+            ctx.set_pixels_per_point(scale);
+            for &language in Language::ALL {
+                language.activate();
+                for width in [330., 472.] {
+                    let mut help = Rect::NOTHING;
+                    let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(width);
+                        let right = ui.max_rect().right();
+                        crate::ui::style::begin_card_header(ui);
+                        app.software_fly_card(ui, &PRODUCTS[&0x59]);
+                        let y = crate::ui::style::finish_card_header(ui).unwrap();
+                        help = Rect::from_center_size(pos2(right - 10., y), Vec2::splat(20.));
+                    });
+                    let mut labels = Vec::new();
+                    for shape in frame.shapes {
+                        if let Shape::Text(t) = shape.shape {
+                            if [tr("Unofficial"), tr("Software-based")].contains(&t.galley.text()) {
+                                labels.push(t.visual_bounding_rect().center().y);
+                            }
+                            assert!(
+                                !t.visual_bounding_rect().intersects(help),
+                                "{language:?} {width} {}",
+                                t.galley.text()
+                            );
+                        }
+                    }
+                    assert_eq!(labels.len(), 2, "{language:?} {width}");
+                    if width >= 472. {
+                        assert!(
+                            (labels[1] - labels[0]).abs() < 6.,
+                            "{language:?} {labels:?}"
+                        );
+                    }
+                }
+            }
+        }
+        old.activate();
     }
 
     #[test]

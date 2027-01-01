@@ -3,6 +3,7 @@
 pub mod banks;
 pub mod cooling;
 pub mod follow;
+pub mod indicators;
 pub mod panel;
 pub mod screen;
 pub mod static_frame;
@@ -53,8 +54,18 @@ pub struct Optimizer {
     pub enabled: bool,
     pub limit: u8,
     pub full: Option<bool>,
+    /// Advisory from a successful, separate SKU query. Never a charge
+    /// command, a claim of authenticity or part of a saved profile.
+    #[serde(skip)]
+    pub battery_warning: bool,
 }
 impl Optimizer {
+    /// On older models no override exists. On newer Blades an unreadable
+    /// override makes the limit informative only, never an editable baseline.
+    pub fn missing_override(self, pid: u16) -> bool {
+        one_full_charge(pid) && self.full.is_none()
+    }
+
     pub fn display(self) -> String {
         if !self.enabled {
             "Off".into()
@@ -66,17 +77,21 @@ impl Optimizer {
     }
     fn valid(self, pid: u16) -> bool {
         valid_limit(self.limit)
-            && self.full.is_some() == has_override(pid)
+            && self.full.is_some() == one_full_charge(pid)
             && (self.enabled || self.full != Some(true))
     }
     fn raw(self) -> u8 {
         (u8::from(self.enabled) << 7) | self.limit
     }
 }
+/// Supported limits when the controller has a Battery Health Optimizer.
+/// One full charge is an independent, temporary override.
+pub const CHARGE_LIMITS: [u8; 7] = [50, 55, 60, 65, 70, 75, 80];
 fn valid_limit(n: u8) -> bool {
-    (50..=80).contains(&n) && n.is_multiple_of(5)
+    CHARGE_LIMITS.contains(&n)
 }
-fn has_override(pid: u16) -> bool {
+/// Models that expose one full charge independently of the saved limit.
+pub fn one_full_charge(pid: u16) -> bool {
     matches!(pid,0x2b6..=0x2b8|0x2c5..=0x2c7|0x2e0|0x2e1)
 }
 pub fn has_logo(pid: u16) -> bool {
@@ -126,8 +141,10 @@ fn read_charge(l: &mut Link) -> Result<Optimizer> {
         limit
     };
     ensure!(valid_limit(limit), "Unsupported charging limit");
-    let full = if has_override(l.pid) {
-        Some(get_byte(l, 15)? & ONCE != 0)
+    let full = if one_full_charge(l.pid) {
+        // 07/92 and 07/8F are independent. A failed second read cannot
+        // tell us the override is off or invalidate a verified charge limit.
+        get_byte(l, 15).ok().map(|flags| flags & ONCE != 0)
     } else {
         None
     };
@@ -135,15 +152,20 @@ fn read_charge(l: &mut Link) -> Result<Optimizer> {
         enabled,
         limit,
         full,
+        battery_warning: panel::battery_warning(l),
     })
 }
 fn write_charge(l: &mut Link, old: Optimizer, new: Optimizer) -> Result<()> {
+    ensure!(
+        !old.missing_override(l.pid),
+        "Read the charge settings again before editing. The one-time charge status is unavailable."
+    );
     ensure!(
         new.valid(l.pid),
         "Use a charge limit from 50% to 80% in steps of 5%"
     );
     ensure!(
-        old.full.is_some() == new.full.is_some(),
+        old.full.is_some() == new.full.is_some() && old.battery_warning == new.battery_warning,
         "Charge controller changed"
     );
     if old.raw() != new.raw() {
@@ -181,42 +203,54 @@ fn led(l: &mut Link, op: u8, profile: u8, zone: u8) -> Result<u8> {
         _ => bail!("Unexpected system lighting reply"),
     }
 }
-fn lid(l: &mut Link) -> Result<(u8, u8)> {
-    let profile = led_selector(l.pid);
-    let state = led(l, 0, profile, 4)?;
-    let effect = led(l, 2, profile, 4)?;
-    ensure!(
-        state <= 1 && matches!(effect, 0 | 2),
-        "Unrecognized lid lighting mode"
-    );
-    Ok((state, effect))
+fn lid_on(l: &mut Link) -> Result<bool> {
+    match led(l, 0, led_selector(l.pid), 4)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("Unrecognized lid lighting mode"),
+    }
 }
-fn displayed_logo(state: (u8, u8)) -> Logo {
-    match state {
-        (0, _) => Logo::Off,
-        (1, 2) => Logo::Breathing,
-        _ => Logo::Static,
+fn lid_style(l: &mut Link) -> Result<Logo> {
+    match led(l, 2, led_selector(l.pid), 4)? {
+        0 => Ok(Logo::Static),
+        2 => Ok(Logo::Breathing),
+        _ => bail!("Unrecognized lid lighting mode"),
+    }
+}
+
+// Synapse 695 module 6737 (getLogoLightingFromDevice) stops at Off.
+// Its hidden style can be unreadable while the LED is switched off.
+fn read_logo(l: &mut Link) -> Result<Logo> {
+    if lid_on(l)? {
+        lid_style(l)
+    } else {
+        Ok(Logo::Off)
     }
 }
 
 fn write_logo(l: &mut Link, old: Value, target: Logo) -> Result<()> {
-    let (on, effect) = lid(l)?;
+    // The display-only shortcut above never authorizes a write. Require
+    // both fields even when the logo was off at the time of review.
+    let on = lid_on(l)?;
+    let effect = lid_style(l)?;
     ensure!(
-        old == Value::Logo(displayed_logo((on, effect))),
+        old == Value::Logo(if on { effect } else { Logo::Off }),
         "The lid effect changed. Refresh before editing it."
     );
-    let state = u8::from(target != Logo::Off);
-    let style = if target == Logo::Breathing { 2 } else { 0 };
+    let state = target != Logo::Off;
+    let style = if state { target } else { Logo::Static };
     let profile = led_selector(l.pid);
     if effect != style {
-        l.request(TX, 3, 2, 3, &[profile, 4, style])?;
-        ensure!(
-            led(l, 2, profile, 4)? == style,
-            "Could not confirm lid effect"
-        );
+        let raw = if style == Logo::Breathing { 2 } else { 0 };
+        l.request(TX, 3, 2, 3, &[profile, 4, raw])?;
+        ensure!(lid_style(l)? == style, "Could not confirm lid effect");
     }
     if on != state {
-        l.request(TX, 3, 0, 3, &[profile, 4, state])
+        ensure!(
+            lid_on(l)? == on,
+            "The lid effect changed. Refresh before editing it."
+        );
+        l.request(TX, 3, 0, 3, &[profile, 4, u8::from(state)])
             .context("Lid effect may have changed. Check the logo power setting.")?;
     }
     Ok(())
@@ -225,7 +259,7 @@ impl Field {
     pub fn supported(self, pid: u16) -> bool {
         match self {
             Self::Charge => {
-                pid == 0xcf || has_override(pid) || matches!(pid,0x28a..=0x28c|0x29d..=0x2a0)
+                pid == 0xcf || one_full_charge(pid) || matches!(pid,0x28a..=0x28c|0x29d..=0x2a0)
             }
             Self::AutoPair => pid == 0xcf,
             Self::Lid => has_logo(pid),
@@ -280,7 +314,7 @@ impl Field {
     pub(super) fn read(self, l: &mut Link) -> Result<Value> {
         ensure!(self.supported(l.pid), "Unknown system control");
         Ok(match self {
-            Self::Lid => Value::Logo(displayed_logo(lid(l)?)),
+            Self::Lid => Value::Logo(read_logo(l)?),
             Self::Charge => Value::Optimizer(read_charge(l)?),
             Self::AutoPair => match l.request(TX, 0, 0xd5, 1, &[])?.as_slice() {
                 &[v @ 0..=1] => Value::Toggle(v == 1),
@@ -345,4 +379,45 @@ pub(super) fn level(l: &mut Link, profile: u8) -> Result<u8> {
 pub(super) fn set_level(l: &mut Link, profile: u8, raw: u8) -> Result<()> {
     l.request(TX, 3, 3, 3, &[profile, 5, raw])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod optimizer_tests {
+    use super::*;
+    #[test]
+    fn only_the_seven_documented_limits_survive_validation() {
+        let mut supported = (0, 0);
+        for product in crate::catalog::PRODUCTS.values().filter(|p| {
+            p.family == "Laptop" && p.controls.contains(&Control::System(Field::Charge))
+        }) {
+            let pid = product.pid;
+            supported.0 += 1;
+            supported.1 += usize::from(one_full_charge(pid));
+            for limit in 0..=u8::MAX {
+                let known = (50..=80).contains(&limit) && limit.is_multiple_of(5);
+                for full in [None, Some(false), Some(true)] {
+                    let charge = Optimizer {
+                        enabled: true,
+                        limit,
+                        full,
+                        battery_warning: false,
+                    };
+                    assert_eq!(
+                        charge.valid(pid),
+                        known && full.is_some() == one_full_charge(pid)
+                    );
+                    if full == Some(true) {
+                        assert!(
+                            !Optimizer {
+                                enabled: false,
+                                ..charge
+                            }
+                            .valid(pid)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(supported, (15, 8));
+    }
 }

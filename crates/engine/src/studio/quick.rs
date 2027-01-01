@@ -17,6 +17,8 @@ pub struct Area(pub [u8; 4]);
 pub const SIZE_KEYS: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
 pub const FPS_KEY: &str = "Frame rate";
 pub const ARGB_FPS_KEY: &str = "Animation frame rate";
+pub const FIRE_SPEED_KEY: &str = "Fire Speed";
+pub const FRAME_FIELDS: [&str; 3] = [ARGB_FPS_KEY, "Color boost", FIRE_SPEED_KEY];
 pub const MAP_KEY: &str = "Map colors to LEDs";
 
 pub fn ambient_settings<'a>(
@@ -70,6 +72,18 @@ impl Area {
         ])
     }
 }
+/// Timing shared by app-rendered Quick Effects and Aether waves.
+pub fn wave_period(rate: i32) -> u32 {
+    match rate {
+        75 => 10000,
+        55 => 6000,
+        40 => 4000,
+        25 => 2500,
+        15 | 16 => 1500,
+        _ => 4000,
+    }
+}
+
 const DURATION: u32 = 120000;
 fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Result<Layer> {
     let text = |k| {
@@ -152,7 +166,9 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
     if kind == Kind::Audio {
         let a = rgb("Color").unwrap_or([0, 255, 0]);
         layer.stops = BTreeMap::from([(0, a), (1000, a)]);
-        layer.motion.gain = number("Color boost", 100).clamp(1, 200) as u16;
+        layer
+            .motion
+            .set_audio_gain(number("Color boost", 100).clamp(1, i32::from(MAX_AUDIO_GAIN)) as u16);
     }
     if kind == Kind::Tidal {
         let a = rgb("Color").unwrap_or([0, 255, 255]);
@@ -164,34 +180,25 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
     }
     layer.motion.period = Some(match kind {
         Kind::Wheel if effect == "Wheel" => 4000,
-        Kind::Wave | Kind::Wheel => match number("Wave Rate", 33) {
-            75 => 10000,
-            55 => 6000,
-            40 => 4000,
-            25 => 2500,
-            15 | 16 => 1500,
-            _ => 4000,
-        },
+        Kind::Wave | Kind::Wheel => wave_period(number("Wave Rate", 33)),
         Kind::Reactive => REACTIVE_DURATIONS[(number("Duration", 2).clamp(1, 3) - 1) as usize],
         Kind::Starlight => match number("Duration", 2) {
             1 => 3000,
             3 => 10000,
             _ => 6000,
         },
-        Kind::Breathing | Kind::Spectrum => match number(
-            if kind == Kind::Breathing {
-                "Breathing Speed"
+        Kind::Breathing | Kind::Spectrum => {
+            let (key, normal) = if kind == Kind::Breathing {
+                ("Breathing Speed", 4000)
             } else {
-                "Spectrum Speed"
-            },
-            0,
-        ) {
-            1 => 2000,
-            2 => 4000,
-            3 => 8000,
-            _ if kind == Kind::Spectrum => 12000,
-            _ => 4000,
-        },
+                ("Spectrum Speed", 12000)
+            };
+            Playback {
+                speed: u8::try_from(number(key, 0)).unwrap_or_default(),
+                ..Default::default()
+            }
+            .period(normal)
+        }
         _ => 4000,
     });
     if effect == "Wheel" {
@@ -291,7 +298,29 @@ pub fn make_frame<'a>(
         layout: id,
         cells: map.all(),
     });
+    if l.kind == Kind::Fire {
+        let speed = match get(FIRE_SPEED_KEY) {
+            Some(Preference::Number(n @ 0..=3)) => *n as u8,
+            None => 0,
+            _ => bail!("Invalid lighting scene"),
+        };
+        l.motion.period = Some(
+            Playback {
+                speed,
+                ..Default::default()
+            }
+            .period(4000),
+        );
+    }
     let fps = match get(ARGB_FPS_KEY) {
+        None | Some(Preference::Number(0))
+            if matches!(
+                l.kind,
+                Kind::Audio | Kind::Fire | Kind::Spectrum | Kind::Breathing
+            ) =>
+        {
+            30
+        }
         None | Some(Preference::Number(0)) => 10,
         Some(Preference::Number(n @ (10 | 15 | 20 | 30))) => *n as u8,
         _ => bail!("Invalid lighting frame rate"),
@@ -404,6 +433,53 @@ mod tests {
     use super::ambient::Rate;
     use super::*;
     #[test]
+    fn linked_quick_effects_keep_their_own_rate_and_two_complete_pulses() -> Result<()> {
+        use crate::product::Preferences;
+        let map = layout::find(0x28d, 1).unwrap();
+        let make = |prefs: &Preferences| make_frame(0x28d, 1, map, |k| prefs.get(k));
+        let mut prefs = Preferences::from([
+            (
+                "Quick Effect".into(),
+                Preference::Choice("Breathing".into()),
+            ),
+            ("Color Mode".into(), Preference::Choice("Two colors".into())),
+            ("Color".into(), Preference::Color([255, 0, 0])),
+            ("Second Color".into(), Preference::Color([0, 0, 255])),
+        ]);
+        let Program::Layers(t) = make(&prefs)? else {
+            unreachable!()
+        };
+        assert_eq!(t.frame_interval(), Rate::new(30).interval());
+        for (ms, expected) in [(1000, [255, 0, 0]), (2000, [0; 3]), (3000, [0, 0, 255])] {
+            assert_eq!(t.pixel(ms, 5, map, &map.cells[0], 0.)?, expected);
+        }
+        prefs.insert(
+            "Quick Effect".into(),
+            Preference::Choice("Spectrum Cycling".into()),
+        );
+        for (speed, period) in [(0, 12000), (1, 6000), (2, 12000), (3, 24000)] {
+            prefs.insert("Spectrum Speed".into(), Preference::Number(speed));
+            let Program::Layers(t) = make(&prefs)? else {
+                unreachable!()
+            };
+            assert_eq!(t.layers[0].motion.period, Some(period));
+        }
+        prefs.insert("Quick Effect".into(), Preference::Choice("Fire".into()));
+        prefs.insert(ARGB_FPS_KEY.into(), Preference::Number(20));
+        for (speed, period) in [(1, 2000), (2, 4000), (3, 8000)] {
+            prefs.insert(FIRE_SPEED_KEY.into(), Preference::Number(speed));
+            let Program::Layers(t) = make(&prefs)? else {
+                unreachable!()
+            };
+            assert_eq!(t.frame_interval(), Rate::new(20).interval());
+            assert_eq!(t.layers[0].motion.period, Some(period));
+        }
+        prefs.insert(FIRE_SPEED_KEY.into(), Preference::Number(4));
+        assert!(make(&prefs).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn argb_startup_only_allows_non_capturing_quick_effects() -> Result<()> {
         use crate::product::Preferences;
         let target = Output::Product(strips::USB);
@@ -450,6 +526,9 @@ mod tests {
             ("Wave", "Wave Rate", 40, 4000, 45),
             ("Wave", "Wave Rate", 25, 2500, 50),
             ("Wave", "Wave Rate", 15, 1500, 60),
+            ("Spectrum Cycling", "Spectrum Speed", 1, 6000, 30),
+            ("Spectrum Cycling", "Spectrum Speed", 2, 12000, 30),
+            ("Spectrum Cycling", "Spectrum Speed", 3, 24000, 30),
             ("Starlight", "Duration", 1, 3000, 60),
             ("Starlight", "Duration", 2, 6000, 45),
             ("Starlight", "Duration", 3, 10000, 30),

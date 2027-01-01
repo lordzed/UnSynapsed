@@ -2,7 +2,7 @@
 //! a nonzero slot and a layer. Read the other layer too, even for a single edit.
 use super::{ActionKind, Control, Link, PRODUCTS, Product, mouse_id, mouse_inventory};
 use crate::{
-    catalog::onboard::{Spec, spec},
+    catalog::onboard::{ResolvedMacro, Spec, spec},
     product::{Assignment, Input, Layers},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -69,6 +69,11 @@ impl Route {
             op,
             controller,
         })
+    }
+
+    fn fits(self, action: &[u8; 7]) -> bool {
+        // The two thresholds precede the function and length in a 10-byte report.
+        self.op != ANALOG || action[1] <= 3
     }
 
     fn check(self, link: &Link, tx: u8) -> Result<()> {
@@ -320,7 +325,7 @@ pub(super) fn physical(p: &Product, s: Spec, b: &Input) -> Option<u8> {
     }
 }
 
-pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
+pub(super) fn supported(p: &Product, s: Spec, key: &str, a: &Assignment) -> bool {
     use ActionKind::*;
     let v = a.binding.value;
     match a.binding.kind {
@@ -350,10 +355,21 @@ pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
         Profile => s.permits(v),
         ProfileSlot => s.navigation.contains('S') && (1..=u16::from(s.slots)).contains(&v),
         WheelMode | Controller | ScrollStage => {
-            crate::product::defaults::allows_extra(p, "", false, &a.binding)
+            crate::product::defaults::allows_extra(p, key, false, &a.binding)
         }
         Perfect180 | NativeDefault | LocalKeymap | MacroQueue | DpiStage | SavedSetting => false,
     }
+}
+
+/// Width only. A local switch does not consume a stored action. The full
+/// planner still validates addresses, layers, macro IDs and action contents.
+pub fn exceeds_payload(p: &Product, b: &Input, binding: &super::Binding) -> bool {
+    let Some(&s) = spec(p.pid) else { return false };
+    Route::new(p, s).is_ok_and(|route| {
+        binding.encode().is_ok_and(|a| !route.fits(&a))
+            && crate::catalog::onboard::inputs::route(p, b).is_none()
+            && super::stored_address(p, b).is_some()
+    })
 }
 
 type Changes = BTreeMap<u8, [Option<Assignment>; 2]>;
@@ -399,7 +415,7 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
                 ) {
                     crate::product::defaults::allows_extra(p, &b.id, layer == 1, &a.binding)
                 } else {
-                    supported(p, s, a)
+                    supported(p, s, key, a)
                 },
                 "{} cannot store {} on {}",
                 p.name,
@@ -422,7 +438,7 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
             }
             let action = binding.encode()?;
             ensure!(
-                route.op != ANALOG || action[1] <= 3,
+                route.fits(&action),
                 "{} exceeds the analog assignment payload",
                 b.label
             );
@@ -471,6 +487,29 @@ impl super::Target {
         Ok(sample.action)
     }
 
+    // A live profile often includes unchanged wheel tilts. The requested
+    // layer must echo back and be stable in both directions. A match can
+    // only skip work. It cannot claim ownership or authorize a SET.
+    pub(super) fn unowned_change(self, link: &mut Link, next: [u8; 7]) -> Result<Option<[u8; 7]>> {
+        if !selectors::bank_proof(link, 0) || self.turn_capable() {
+            return self.read(link).map(Some);
+        }
+        let route = self.live_route();
+        route.check(link, route.tx)?;
+        let pair = route.observe_layers(link, 0, self.id, |_, _, _| Ok(()))?;
+        let current = pair[usize::from(self.shift)];
+        if current.reported == u8::from(self.shift)
+            && super::key_action(current.action) == super::key_action(next)
+        {
+            return Ok(None);
+        }
+        ensure!(
+            selectors::BankCheck::default().proven(route, link, 0, self.id, &pair)?,
+            selectors::indistinguishable(self.id)
+        );
+        Ok(Some(current.action))
+    }
+
     pub(super) fn check_live_pair(
         self,
         link: &mut Link,
@@ -498,17 +537,32 @@ impl super::Target {
         )
     }
 
+    fn live_pair(self, link: &Link, pair: &[Record]) -> super::LiveReading {
+        let layer = usize::from(self.shift);
+        super::LiveReading {
+            action: pair[layer].action,
+            other: Some(pair[1 - layer].action),
+            fixed_mode: fixed_selector(link, 0, pair).then_some(pair[0].reported),
+        }
+    }
+
+    pub(super) fn same_live_pair(
+        self,
+        link: &mut Link,
+        before: &super::LiveReading,
+    ) -> Result<bool> {
+        let route = self.live_route();
+        route.check(link, route.tx)?;
+        let pair = route.observe_layers(link, 0, self.id, |_, _, _| Ok(()))?;
+        Ok(self.live_pair(link, &pair) == *before)
+    }
+
     pub(super) fn live_read(self, link: &mut Link) -> Result<super::LiveReading> {
         let route = self.live_route();
         route.check(link, route.tx)?;
         if paired_selectors(link, 0) {
             let pair = route.layers(link, 0, self.id)?;
-            let layer = usize::from(self.shift);
-            Ok(super::LiveReading {
-                action: pair[layer].action,
-                other: Some(pair[1 - layer].action),
-                fixed_mode: fixed_selector(link, 0, &pair).then_some(pair[0].reported),
-            })
+            Ok(self.live_pair(link, &pair))
         } else {
             Ok(super::LiveReading {
                 action: route.read(link, self.address())?.action,
@@ -691,17 +745,17 @@ impl StoredKeys {
             .collect()
     }
 
-    pub(crate) fn commit(
+    pub(in crate::catalog) fn commit(
         &self,
         link: &mut Link,
-        resolved: &BTreeMap<String, u16>,
+        resolved: &BTreeMap<String, ResolvedMacro>,
         mut guard: impl FnMut(&mut Link) -> Result<()>,
     ) -> Result<()> {
         let route = self.route;
         route.check(link, route.tx)?;
         for name in self.macro_names() {
             ensure!(
-                resolved.get(&name).is_some_and(|n| *n != 0),
+                resolved.get(&name).is_some_and(|m| m.id != 0),
                 "Missing verified macro “{name}”"
             );
         }
@@ -710,8 +764,12 @@ impl StoredKeys {
             for (layer, a) in layers.iter().enumerate() {
                 let Some(a) = a else { continue };
                 let mut binding = a.binding.clone();
-                if let Some(name) = &a.name {
-                    binding.value = resolved[name];
+                let fixed = fixed_selector(link, self.slot, &expected);
+                let named = a.name.as_ref().map(|name| resolved[name]);
+                if let Some(m) = named {
+                    // With a fixed echo either pair can require a bank scan.
+                    // Use the ID for projection only until that scan finishes.
+                    binding.value = if fixed { m.id } else { m.checked_id(link)? };
                 }
                 let mut next = Record {
                     action: binding.encode()?,
@@ -726,10 +784,8 @@ impl StoredKeys {
                     route.layers(link, self.slot, id)? == expected,
                     "Input {id} changed after review"
                 );
-                if next.matches(expected[layer]) {
-                    continue;
-                }
-                if fixed_selector(link, self.slot, &expected) {
+                let changed = !next.matches(expected[layer]);
+                if fixed && changed {
                     selectors::projected(
                         route,
                         link,
@@ -739,6 +795,22 @@ impl StoredKeys {
                         [next.action, expected[1 - layer].action],
                         &[],
                     )?;
+                }
+                if let Some(m) = named.filter(|_| fixed) {
+                    // Check even a matching numeric ID. After flash I/O
+                    // repeat the exact proven pair without another bank scan.
+                    m.checked_id(link)?;
+                    ensure!(
+                        route.inventory(link)?.contains(&id),
+                        "Input {id} disappeared"
+                    );
+                    ensure!(
+                        route.observe_layers(link, self.slot, id, |_, _, _| Ok(()))? == expected,
+                        "Input {id} changed after review"
+                    );
+                }
+                if !changed {
+                    continue;
                 }
                 guard(link)?;
                 let args = next.packet(route.op, [self.slot, id, layer as u8]);
@@ -771,13 +843,21 @@ impl StoredKeys {
 /// Reserve even dangling macro IDs before allocating new macros. An unknown
 /// function may reference storage that looks free in the macro directory.
 pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> {
+    Ok(macro_references(link, tx, slots)?.into_keys().collect())
+}
+
+pub(crate) fn macro_references(
+    link: &mut Link,
+    tx: u8,
+    slots: &[u8],
+) -> Result<BTreeMap<u16, BTreeSet<u8>>> {
     let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
     let s = *spec(link.pid).context("No profile storage")?;
     let route = Route::new(p, s)?;
     route.check(link, tx)?;
     ensure!(s.feature("macroGroup"), "No stored macros on this device");
     let ids = route.inventory(link)?;
-    let mut reserved = BTreeSet::new();
+    let mut reserved = BTreeMap::<u16, BTreeSet<u8>>::new();
     for slot in std::iter::once(0).chain(slots.iter().copied().filter(|&slot| slot != 0)) {
         ensure!(slot <= s.slots, "Invalid profile number");
         for &id in &ids {
@@ -794,7 +874,7 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
                             n != 0,
                             "Invalid macro reference on input {id} in slot {slot}"
                         );
-                        reserved.insert(n);
+                        reserved.entry(n).or_default().insert(slot);
                     }
                     // Known non-macro functions include keyboard-only media,
                     // lighting, controller, and system keys.

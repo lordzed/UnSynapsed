@@ -24,6 +24,26 @@ fn held_key(key: Chord) -> bool {
 pub(super) fn label(model: u16, action: Adjustment) -> String {
     format!("{} · {}", games::device_name(model), notice(action.label()))
 }
+
+pub(super) fn choices(sensor: Sensor, held: bool, wheel: bool) -> impl Iterator<Item = Adjustment> {
+    use Adjustment::*;
+    [
+        Next,
+        Previous,
+        CycleUp,
+        CycleDown,
+        Increase,
+        Decrease,
+        Clutch([800; 2]),
+        OnTheFly,
+    ]
+    .into_iter()
+    .filter(move |&action| match action {
+        OnTheFly => held && wheel && sensor.accepts(action),
+        Clutch(_) => held && sensor.accepts(action),
+        _ => sensor.accepts(action),
+    })
+}
 pub(super) fn valid(model: u16, action: Adjustment, key: Chord) -> bool {
     if action == Adjustment::OnTheFly && !(104..=115).contains(&key.usage) {
         return false;
@@ -86,8 +106,8 @@ impl Registration {
     pub fn current(&self, scope: &Scope, action: Adjustment, at: Instant) -> bool {
         at >= self.since && self.scope == *scope && self.action == action
     }
-    pub fn trigger(&self, usage: u8) -> crate::catalog::sensitivity::Trigger {
-        crate::catalog::sensitivity::Trigger::Registered(usage, Arc::downgrade(&self.lease))
+    pub fn trigger(&self, usage: u8, press: DevicePress) -> crate::catalog::sensitivity::Trigger {
+        crate::catalog::sensitivity::Trigger::Registered(usage, Arc::downgrade(&self.lease), press)
     }
 }
 
@@ -103,8 +123,9 @@ impl App {
         &mut self,
         key: Chord,
         destination: Destination,
-        at: Instant,
+        press: DevicePress,
     ) {
+        let at = press.at();
         let Some(link) = self
             .global_links()
             .iter()
@@ -112,7 +133,7 @@ impl App {
         else {
             return;
         };
-        let Some(scope) = self.registered_press(link, at) else {
+        let Some(scope) = self.registered_press(link, at.instant()) else {
             return;
         };
         let Some((_, action)) = destination.sensitivity() else {
@@ -125,15 +146,19 @@ impl App {
         let registration = &self.shortcuts.sensitivity[&key];
         #[cfg(target_os = "linux")]
         let trigger = if crate::hotkeys::wayland::session() {
-            let Some(hold) = self.shortcuts.registry.portal_hold(key, at) else {
+            let Some(hold) = self.shortcuts.registry.portal_hold(key, at.instant()) else {
                 return;
             };
-            crate::catalog::sensitivity::Trigger::Portal(hold, Arc::downgrade(&registration.lease))
+            crate::catalog::sensitivity::Trigger::Portal(
+                hold,
+                Arc::downgrade(&registration.lease),
+                press,
+            )
         } else {
-            registration.trigger(key.usage)
+            registration.trigger(key.usage, press)
         };
         #[cfg(not(target_os = "linux"))]
-        let trigger = registration.trigger(key.usage);
+        let trigger = registration.trigger(key.usage, press);
         self.send(Job::Sensitivity(crate::catalog::sensitivity::Request {
             sensor: scope.sensor,
             action,
@@ -323,19 +348,15 @@ fn editor_layout(ui: &mut Ui, d: &mut Destination, key: Chord, card: bool) -> bo
             }
             ui.add_sized(
                 vec2(width, 30.),
-                DragValue::new(&mut xy[0])
-                    .speed(step)
-                    .range(range.clone())
-                    .suffix(" DPI"),
+                numeric_drag(&mut xy[0], range.clone(), |field| {
+                    field.speed(step).suffix(" DPI")
+                }),
             );
             if split {
                 ui.label("Y");
                 ui.add_sized(
                     vec2(width, 30.),
-                    DragValue::new(&mut xy[1])
-                        .speed(step)
-                        .range(range)
-                        .suffix(" DPI"),
+                    numeric_drag(&mut xy[1], range, |field| field.speed(step).suffix(" DPI")),
                 );
             } else {
                 xy[1] = xy[0];
@@ -344,23 +365,17 @@ fn editor_layout(ui: &mut Ui, d: &mut Destination, key: Chord, card: bool) -> bo
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Hold for"));
-            ui.add(
-                DragValue::new(&mut xy[0])
-                    .speed(step)
-                    .range(range.clone())
-                    .suffix(" DPI"),
-            );
+            ui.add(numeric_drag(&mut xy[0], range.clone(), |field| {
+                field.speed(step).suffix(" DPI")
+            }));
             if f.xy == Some(true) {
                 ui.checkbox(&mut split, tr("Enable X/Y"));
             }
             if split {
                 ui.label("Y");
-                ui.add(
-                    DragValue::new(&mut xy[1])
-                        .speed(step)
-                        .range(range)
-                        .suffix(" DPI"),
-                );
+                ui.add(numeric_drag(&mut xy[1], range, |field| {
+                    field.speed(step).suffix(" DPI")
+                }));
             } else {
                 xy[1] = xy[0];
             }
@@ -532,6 +547,36 @@ mod tests {
     }
 
     #[test]
+    fn desktop_sensitivity_uses_each_mouse_once_and_clutches_only_on_held_sources() {
+        use Adjustment::*;
+        let mut app = App::workspace(&Context::default());
+        for pid in [
+            0x0046, 0x0050, 0x0053, 0x005c, 0x0063, 0x006a, 0x006b, 0x006e, 0x0071, 0x0074,
+        ] {
+            app.hardware.connected = vec![pid, pid];
+            assert!(app.shortcut_sensor(pid).is_none());
+            app.hardware.connected.pop();
+            let sensor = app.shortcut_sensor(pid).unwrap();
+            let held = choices(sensor, true, false).collect::<Vec<_>>();
+            let pulse = choices(sensor, false, false).collect::<Vec<_>>();
+            for action in [Next, Previous, CycleUp, CycleDown, Increase, Decrease] {
+                assert_eq!(held.contains(&action), sensor.accepts(action));
+                assert_eq!(pulse.contains(&action), sensor.accepts(action));
+            }
+            let clutch = Clutch([800; 2]);
+            assert_eq!(held.contains(&clutch), sensor.accepts(clutch));
+            assert!(!pulse.contains(&clutch));
+            assert!(!held.contains(&OnTheFly));
+            assert_eq!(
+                choices(sensor, true, true).any(|a| a == OnTheFly),
+                sensor.accepts(OnTheFly)
+            );
+            app.hardware.connected.clear();
+            assert!(app.shortcut_sensor(pid).is_none());
+        }
+    }
+
+    #[test]
     fn every_stage_and_step_press_expires_on_bank_replacement_or_reconnect() {
         use crate::catalog::units::Unit;
         let dir = tempfile::tempdir().unwrap();
@@ -672,11 +717,13 @@ mod tests {
         app.shortcuts.sensitivity = app.active_shortcuts().1;
         let queued = Instant::now();
         assert!(app.registered_press(&link, queued).is_some());
-        let Trigger::Registered(_, lease) =
-            app.shortcuts.sensitivity[&link.chord].trigger(link.chord.usage)
+        let at = DevicePress::Key(PressTime::now());
+        let Trigger::Registered(_, lease, received) =
+            app.shortcuts.sensitivity[&link.chord].trigger(link.chord.usage, at)
         else {
             panic!("Expected a scoped trigger");
         };
+        assert_eq!(received, at);
         app.shortcuts.sensitivity = app.active_shortcuts().1;
         assert!(lease.upgrade().is_some());
         app.library

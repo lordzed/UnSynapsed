@@ -10,19 +10,6 @@ use std::collections::BTreeMap;
 pub(in crate::ui) mod colors;
 pub(super) use colors::static_color;
 
-const NAMES: &[(u16, &str)] = &[
-    (0, "None"),
-    (1, "Static"),
-    (2, "Breathing"),
-    (3, "Spectrum Cycling"),
-    (4, "Wave"),
-    (5, "Reactive"),
-    (6, "Ripple"),
-    (7, "Starlight"),
-    (9, "Fire"),
-    (12, "Wheel"),
-];
-
 // Shared effect selector, using the native card style on every lighting page.
 pub(super) fn effect_combo(
     ui: &mut Ui,
@@ -32,21 +19,154 @@ pub(super) fn effect_combo(
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 30.;
-        card_combo(ui, id, selected).show_ui(ui, options);
+        // The stock popup height cuts through the sixth enlarged row.
+        // Fit a whole number of rows and keep overflow scrollable.
+        let gap = ui.spacing().item_spacing.y;
+        let row = ui.spacing().interact_size.y + gap;
+        let room = (ui.ctx().content_rect().height() - 64.) * 0.5;
+        let rows = ((room + gap) / row).floor().clamp(1., 10.);
+        card_combo(ui, id, selected)
+            .height(rows * row - gap)
+            .show_ui(ui, options);
     });
 }
 
-// A compact inline toolbar reserves room for neighboring actions.
-pub(super) fn effect_combo_compact(
+/// Backend-neutral effect menu. Values are supplied by the caller, so a
+/// dedicated Light ID is never interpreted as a catalog effect ID.
+pub(super) fn effect_choice<T: Copy + PartialEq>(
     ui: &mut Ui,
-    id: impl std::hash::Hash + std::fmt::Debug,
+    id: &str,
+    current: T,
     selected: &str,
-    options: impl FnOnce(&mut Ui),
-) {
-    ui.scope(|ui| {
-        ui.set_max_width(ui.available_width().min(264.));
-        effect_combo(ui, id, selected, options);
+    choices: &[(T, &str)],
+) -> Option<T> {
+    let mut picked = None;
+    effect_combo(ui, id, tr(selected), |ui| {
+        for &(value, label) in choices {
+            if ui.selectable_label(current == value, tr(label)).clicked() {
+                picked = Some(value);
+            }
+        }
     });
+    ui.add_space(6.);
+    picked
+}
+
+/// Adapt dedicated effect IDs to the shared effect selector.
+pub(super) fn profile_effect_choice(
+    ui: &mut Ui,
+    light: &mut Light,
+    allowed: impl Fn(u8) -> bool,
+) -> bool {
+    let label = |effect: u8| {
+        if effect == 3 {
+            "Spectrum Cycling"
+        } else {
+            FX.get(usize::from(effect)).copied().unwrap_or("Select…")
+        }
+    };
+    let choices: Vec<_> = (0..FX.len() as u8)
+        .filter(|&id| allowed(id))
+        .map(|id| (id, label(id)))
+        .collect();
+    let selected = choices
+        .iter()
+        .find(|(id, _)| *id == light.effect)
+        .map_or("Select…", |(_, text)| *text);
+    let Some(next) = effect_choice(ui, "preset", light.effect, selected, &choices) else {
+        return false;
+    };
+    if next != light.effect {
+        light.effect = next;
+        light.random = false;
+    }
+    // Re-selecting the current zone's effect can update the other zones.
+    true
+}
+
+/// Preserve the dedicated effect parameter encoding; only the fields are shared.
+pub(super) fn profile_effect_parameters(ui: &mut Ui, light: &mut Light, show_static: bool) {
+    if light.effect == 2 {
+        field_switch(ui, &mut light.random, tr("Random colors"));
+    }
+    if (show_static && light.effect == 1)
+        || matches!(light.effect, 5 | 6 | 9 | 10)
+        || light.effect == 2 && !light.random
+    {
+        effect_color(ui, "Color", &mut light.rgb);
+    }
+    if matches!(light.effect, 6 | 9 | 10) {
+        dock_color(ui, "Color 2", &mut light.alt);
+    }
+    if matches!(light.effect, 4 | 5) {
+        expandable_subcard(ui, "Additional effect settings", None, |ui| {
+            if light.effect == 4
+                && let Some(direction) = effect_direction(
+                    ui,
+                    if light.reverse { 2 } else { 1 },
+                    &[(1, "Left"), (2, "Right")],
+                )
+            {
+                light.reverse = direction == 2;
+            }
+            ui.label(tr("Speed"));
+            preset_choices(ui, &mut light.speed, &[1, 2, 3], |n| n.to_string());
+        });
+    }
+}
+
+/// Shared palette row. Dedicated lights keep their original RGB values.
+pub(super) fn effect_color(ui: &mut Ui, label: &str, rgb: &mut [u8; 3]) -> bool {
+    ui.push_id(label, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if label != "Color 2" {
+                ui.label(tr(label));
+            }
+            palette_button(ui, label, rgb)
+        })
+        .inner
+    })
+    .inner
+}
+
+pub(super) fn effect_direction(ui: &mut Ui, current: i32, choices: &[(i32, &str)]) -> Option<i32> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("Direction"));
+        for &(code, name) in choices {
+            let icon = match name {
+                "Left" => "←",
+                "Right" => "→",
+                "Up" => "↑",
+                "Down" => "↓",
+                "Outward" => "←→",
+                "Inward" => "→←",
+                "Clockwise" => "↻",
+                "Counterclockwise" => "↺",
+                _ => name,
+            };
+            let button = ui
+                .selectable_label(current == code, icon)
+                .on_hover_text(tr(name));
+            button.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    ui.is_enabled(),
+                    current == code,
+                    tr(name),
+                )
+            });
+            if button.clicked() {
+                picked = Some(code);
+            }
+        }
+        if let Some((_, title)) = choices.iter().find(|(v, _)| *v == current) {
+            caption(ui, tr(title));
+        } else {
+            caption(ui, trf!("Device · {0}", current));
+        }
+    });
+    picked
 }
 
 #[derive(Default, PartialEq, Clone)]
@@ -98,16 +218,10 @@ impl Editor {
                 label
             };
         ui.push_id(label, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if title != "Color 2" {
-                    ui.label(tr(title));
-                }
-                let changed = palette_button(ui, title, &mut rgb);
-                if changed || known.is_none() && (choose || command(ui, tr("Use color")).clicked())
-                {
-                    self.0.insert(label, Preference::Color(rgb));
-                }
-            });
+            let changed = effect_color(ui, title, &mut rgb);
+            if changed || known.is_none() && (choose || command(ui, tr("Use color")).clicked()) {
+                self.0.insert(label, Preference::Color(rgb));
+            }
         });
     }
 
@@ -154,7 +268,11 @@ impl Editor {
         choices: &[(i32, &str)],
     ) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr(label));
+            ui.label(tr(if label == crate::studio::quick::FIRE_SPEED_KEY {
+                "Speed"
+            } else {
+                label
+            }));
             for &(value, title) in choices {
                 if ui.selectable_label(current == value, tr(title)).clicked() {
                     self.0.insert(label, Preference::Number(value));
@@ -166,41 +284,9 @@ impl Editor {
         });
     }
     fn direction(&mut self, ui: &mut Ui, key: &'static str, current: i32, choices: &[(i32, &str)]) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Direction"));
-            for &(code, name) in choices {
-                let icon = match name {
-                    "Left" => "←",
-                    "Right" => "→",
-                    "Up" => "↑",
-                    "Down" => "↓",
-                    "Outward" => "←→",
-                    "Inward" => "→←",
-                    "Clockwise" => "↻",
-                    "Counterclockwise" => "↺",
-                    _ => name,
-                };
-                let button = ui
-                    .selectable_label(current == code, icon)
-                    .on_hover_text(tr(name));
-                button.widget_info(|| {
-                    WidgetInfo::selected(
-                        WidgetType::SelectableLabel,
-                        ui.is_enabled(),
-                        current == code,
-                        tr(name),
-                    )
-                });
-                if button.clicked() {
-                    self.0.insert(key, Preference::Number(code));
-                }
-            }
-            if let Some((_, title)) = choices.iter().find(|(v, _)| *v == current) {
-                caption(ui, tr(title));
-            } else {
-                caption(ui, trf!("Device · {0}", current));
-            }
-        });
+        if let Some(code) = effect_direction(ui, current, choices) {
+            self.0.insert(key, Preference::Number(code));
+        }
     }
     pub fn show(
         &mut self,
@@ -310,13 +396,18 @@ impl Editor {
             .filter(|_| !zone)
             .map_or(&[][..], |f| f.options.as_slice());
         let dirs = field
-            .filter(|f| !f.directions.is_empty() && (!zone || f.directions.len() == 2))
+            .filter(|f| !f.directions.is_empty())
             .map_or(&[1, 2][..], |f| f.directions.as_slice());
+        let dirs = if zone {
+            presets::direct_wave_directions(dirs)
+        } else {
+            dirs
+        };
         let prior = self.clone();
         let mut options = choices.iter().map(String::as_str).collect::<Vec<_>>();
         if let Some(mask) = mask {
-            for &(id, name) in NAMES {
-                if mask & (1 << id) != 0 && !options.contains(&name) {
+            for name in presets::names(mask) {
+                if !options.contains(&name) {
                     options.push(name);
                 }
             }
@@ -344,15 +435,16 @@ impl Editor {
         } else {
             self.name()
         };
-        let mut picked = None;
-        effect_combo(ui, "preset", tr(text), |ui| {
-            for option in options {
-                if ui.selectable_label(text == option, tr(option)).clicked() {
-                    picked = Some(option);
-                }
-            }
-        });
-        ui.add_space(6.);
+        let choices: Vec<_> = options
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (i, name))
+            .collect();
+        let current = options
+            .iter()
+            .position(|&name| name == text)
+            .unwrap_or(usize::MAX);
+        let picked = effect_choice(ui, "preset", current, text, &choices).map(|i| options[i]);
         if let Some(mut name) = picked {
             if fast && matches!(name, "Fast Wave" | "Wave") {
                 self.0.insert(
@@ -425,34 +517,26 @@ impl Editor {
                 ui.vertical(|ui| self.color(ui, "Second Color", [0, 0, 255], fill));
             });
         } else if name == "Audio Meter" {
+            caption(ui, tr("Choose a playback output in Settings > Lighting."));
             self.color(ui, "Color", [0, 255, 0], fill);
         }
         // Initialize a newly chosen direction even if the settings card is closed.
         let choices = dirs
             .iter()
-            .map(|&code| {
-                (
-                    i32::from(code),
-                    match code {
-                        1 => "Left",
-                        2 => "Right",
-                        3 => "Up",
-                        4 => "Down",
-                        5 => "Outward",
-                        6 => "Inward",
-                        8 | 11 => "Clockwise",
-                        7 | 12 => "Counterclockwise",
-                        _ => "Device",
-                    },
-                )
-            })
+            .map(|&code| (i32::from(code), direction_name(code)))
             .collect::<Vec<_>>();
-        let default = if dirs.contains(&2) { 2 } else { choices[0].0 };
+        let default = if dirs.contains(&2) {
+            2
+        } else {
+            choices.first().map_or(2, |q| q.0)
+        };
         let mut direction = match self.0.get("Wave Direction") {
             Some(Preference::Number(code)) => presets::wave_option(*code, dirs),
             _ => default,
         };
-        if name == "Wave" && picked.is_some() {
+        if name == "Wave" && dirs.is_empty() {
+            caption(ui, tr("This preset lets you change Wave speed only."));
+        } else if name == "Wave" && picked.is_some() {
             if !choices.iter().any(|(code, _)| *code == direction) {
                 direction = default;
             }
@@ -473,14 +557,19 @@ impl Editor {
                 "Wave" | "Wheel" | "Starlight" | "Tidal" | "Breathing" | "Spectrum Cycling"
             );
         let frame_fps = !port && !extra.is_empty() && !is_native && !name.is_empty();
-        let speed = if name == "Breathing" {
-            "Breathing Speed"
-        } else {
-            "Spectrum Speed"
+        let speed = match name.as_str() {
+            "Breathing" => "Breathing Speed",
+            "Fire" => crate::studio::quick::FIRE_SPEED_KEY,
+            _ => "Spectrum Speed",
         };
-        let has_speed = matches!(name.as_str(), "Breathing" | "Spectrum Cycling")
-            && (field.is_some_and(|f| f.effect_speed)
-                || matches!(self.0.get(speed), Some(Preference::Number(1..=3))));
+        let has_speed = if name == "Fire" {
+            frame_fps
+        } else {
+            matches!(name.as_str(), "Breathing" | "Spectrum Cycling")
+                && (!extra.is_empty()
+                    || field.is_some_and(|f| f.effect_speed)
+                    || matches!(self.0.get(speed), Some(Preference::Number(1..=3))))
+        };
         if has_speed
             || argb_fps
             || frame_fps
@@ -517,7 +606,9 @@ impl Editor {
                         }
                     }
                     "Wave" => {
-                        self.direction(ui, "Wave Direction", direction, &choices);
+                        if !choices.is_empty() {
+                            self.direction(ui, "Wave Direction", direction, &choices);
+                        }
                         if argb_fps
                             || !fast
                             || self.0.get("Wave Rate") != Some(&Preference::Number(16))
@@ -549,11 +640,11 @@ impl Editor {
                     "Audio Meter" => {
                         let mut gain = self.number_value("Color boost", 100);
                         if ui
-                            .add(
-                                Slider::new(&mut gain, 1..=200)
-                                    .text(tr("Color boost"))
-                                    .suffix("%"),
-                            )
+                            .add(numeric_slider(
+                                &mut gain,
+                                1..=i32::from(crate::studio::MAX_AUDIO_GAIN),
+                                |field| field.text(tr("Color boost")).suffix("%"),
+                            ))
                             .changed()
                         {
                             self.0.insert("Color boost", Preference::Number(gain));
@@ -618,6 +709,20 @@ impl Editor {
     }
 }
 
+pub(super) fn direction_name(code: u8) -> &'static str {
+    match code {
+        1 => "Left",
+        2 => "Right",
+        3 => "Up",
+        4 => "Down",
+        5 => "Outward",
+        6 => "Inward",
+        8 | 11 => "Clockwise",
+        7 | 12 => "Counterclockwise",
+        _ => "Device",
+    }
+}
+
 pub(super) fn zone(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value) {
     effect_editor(ui, pid, mask, value, false);
 }
@@ -627,6 +732,7 @@ pub(super) fn effect_editor(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value,
     presets::show_effect(*value, &[], |k, v| {
         edit.0.insert(k, v);
     });
+    let rejected = ui.make_persistent_id(("rejected-effect", pid, mask));
     if edit.edit(
         ui,
         field,
@@ -639,10 +745,21 @@ pub(super) fn effect_editor(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value,
         None,
         None,
         false,
-    ) && let Ok(Some(new)) = presets::from_preferences(|key| edit.0.get(key))
-        && presets::supported_on(pid, mask, new, Some(*value))
-    {
-        *value = new;
+    ) {
+        if let Ok(Some(new)) = presets::from_preferences(|key| edit.0.get(key))
+            && presets::supported_on(pid, mask, new, Some(*value))
+        {
+            *value = new;
+            ui.data_mut(|d| d.remove::<Value>(rejected));
+        } else {
+            ui.data_mut(|d| d.insert_temp(rejected, *value));
+        }
+    }
+    if ui.data(|d| d.get_temp::<Value>(rejected)) == Some(*value) {
+        caption(
+            ui,
+            tr("This light does not offer the selected effect or speed"),
+        );
     }
 }
 
@@ -735,4 +852,94 @@ pub(super) fn dock_color(ui: &mut Ui, label: &str, rgb: &mut [u8; 3]) {
             palette_button(ui, label, rgb);
         });
     });
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    use presets::Preset;
+
+    // Both Wi-Fi editors use the same picker, reconstructed from the last
+    // reading each frame. Exercise that path including its popup and rate card.
+    fn click(ctx: &Context, pid: u16, value: &mut Value, label: &str) -> FullOutput {
+        let mut frame = |events| {
+            offscreen_frame(
+                ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| zone(ui, pid, (1 << 3) | (1 << 4), value),
+            )
+        };
+        frame(vec![]);
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr(label) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label} on {pid:04X}"));
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        frame(vec![])
+    }
+
+    #[test]
+    fn wifi_wave_picker_commits_new_effect_and_preserves_a_reported_direction() {
+        for (pid, direction) in [(0x30c, 1), (0x30d, 1), (0x310, 1), (0x316, 1), (0x317, 2)] {
+            let ctx = Context::default();
+            let mut value = Value::Effect(3, [0; 3]);
+            click(&ctx, pid, &mut value, "Spectrum Cycling");
+            let out = click(&ctx, pid, &mut value, "Wave");
+            assert_eq!(
+                value,
+                Value::Preset(Preset::Wave {
+                    direction,
+                    rate: 33
+                })
+            );
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == tr("This preset lets you change Wave speed only."))),
+                matches!(pid, 0x30c | 0x30d));
+            let direction = 3 - direction;
+            value = Value::Preset(Preset::Wave {
+                direction,
+                rate: 40,
+            });
+            let settings = click(&ctx, pid, &mut value, "Additional effect settings");
+            let has = |s: &str| {
+                settings
+                    .shapes
+                    .iter()
+                    .any(|sh| matches!(&sh.shape, Shape::Text(t) if t.galley.text() == s))
+            };
+            assert_eq!(has("←"), matches!(pid, 0x310 | 0x316));
+            assert_eq!(has("↑"), pid == 0x317);
+            assert!(!has("↻"));
+            click(&ctx, pid, &mut value, "2");
+            assert_eq!(
+                value,
+                Value::Preset(Preset::Wave {
+                    direction,
+                    rate: 55
+                })
+            );
+        }
+    }
 }

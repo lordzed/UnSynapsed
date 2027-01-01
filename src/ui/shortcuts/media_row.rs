@@ -18,45 +18,79 @@ impl State {
     fn action(&self, key: Chord) -> Option<Media> {
         let pid = self.owner.as_ref()?.0.pid;
         self.keys.contains(&key).then_some(())?;
-        function_row::media_shortcut(pid, key.usage)
+        function_row::media_shortcut(PRODUCTS.get(&pid)?.model, key.usage)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn route(&self, key: Chord) -> Option<crate::hotkeys::wayland::Kind> {
+        use crate::hotkeys::wayland::Kind;
+        let pid = self.owner.as_ref()?.0.pid;
+        Some(match self.action(key)? {
+            Media::Keyboard(_) => Kind::Lighting,
+            _ if PRODUCTS.get(&pid)?.family == "Keyboard" => Kind::Productivity,
+            _ => Kind::Media,
+        })
     }
     #[cfg(target_os = "linux")]
     pub(super) fn routes(
         &self,
     ) -> impl Iterator<Item = (Chord, crate::hotkeys::wayland::Kind)> + '_ {
-        use crate::hotkeys::wayland::Kind;
-        self.keys.iter().filter_map(|&key| {
-            let kind = match self.action(key)? {
-                Media::Keyboard(_) => Kind::Lighting,
-                _ => Kind::Media,
-            };
-            Some((key, kind))
-        })
+        self.keys
+            .iter()
+            .filter_map(|&key| Some((key, self.route(key)?)))
     }
 }
 impl App {
+    pub(in crate::ui) fn media_connection(&self, pid: u16) -> Option<Unit> {
+        let p = PRODUCTS.get(&pid)?;
+        let unit = self.hardware.arrival(pid)?;
+        if unit.pid != pid
+            || unit.bluetooth
+            || !self.hardware.connected.contains(&pid)
+            || !function_row::software_media(p)
+        {
+            return None;
+        }
+        if p.variant == "Receiver" {
+            // The bundled receiver can stay connected with just a mouse.
+            // Its own keyboard occupies the original slot, not a guest slot.
+            let list = self.hardware.receiver_slots.get(&pid)?;
+            if list.receiver != pid
+                || !list.known()
+                || !list.devices().any(|d| d.pid == pid && d.awake)
+            {
+                return None;
+            }
+        }
+        Some(unit)
+    }
+
     fn media_owner(&self) -> Option<(Unit, String)> {
         if !self.shortcut_session_allowed() {
             return None;
         }
-        let mut laptops = self.hardware.connected.iter().filter_map(|pid| {
+        let mut candidates = self.hardware.connected.iter().filter_map(|pid| {
             let p = PRODUCTS.get(pid)?;
-            (p.family == "Laptop").then_some(p)
+            let profile = &self.library.products.get(&p.model)?.selected;
+            if !self.media_approved(p.pid, profile) || !self.function_row(p, None).multimedia {
+                return None;
+            }
+            Some((p, profile, self.media_connection(p.pid)?))
         });
-        let p = laptops.next()?;
-        if laptops.next().is_some()
-            || !function_row::software_media(p)
+        let (p, profile, unit) = candidates.next()?;
+        if candidates.next().is_some()
             || self.foreground_inputs(p.pid)
+            || p.family == "Laptop"
+                && self.hardware.connected.iter().any(|&id| {
+                    id != p.pid
+                        && PRODUCTS
+                            .get(&id)
+                            .is_some_and(|other| other.family == "Laptop")
+                })
         {
             return None;
         }
-        let unit = self.hardware.arrival(p.pid)?;
-        let profile = &self.library.products.get(&p.model)?.selected;
-        (unit.pid == p.pid
-            && !unit.bluetooth
-            && self.media_approved(p.pid, profile)
-            && self.function_row(p, None).multimedia)
-            .then(|| (unit, profile.clone()))
+        Some((unit, profile.clone()))
     }
     pub(super) fn refresh_media_row(&mut self) {
         if let Some(rx) = self.shortcuts.media_row.pending.as_ref() {
@@ -78,6 +112,7 @@ impl App {
         let mut keys = BTreeSet::new();
         if let Some((unit, _)) = &owner {
             let recording = self.record_reservations();
+            let model = PRODUCTS[&unit.pid].model;
             for usage in 58..=68 {
                 let k = Chord { usage, mods: 0 };
                 if self.assigned_shortcut(k)
@@ -96,9 +131,9 @@ impl App {
                 {
                     continue;
                 }
-                if let Some(action) = function_row::media_shortcut(unit.pid, usage)
+                if let Some(action) = function_row::media_shortcut(model, usage)
                     && (!matches!(action, Media::Keyboard(_))
-                        || (!self.hardware.lighting_disabled
+                        || (self.hardware.allows_lighting(unit.pid)
                             && self.backlight_pid(unit.pid) == Some(unit.pid)))
                 {
                     keys.insert(k);
@@ -108,57 +143,98 @@ impl App {
         if self.shortcuts.media_row.owner != owner || self.shortcuts.media_row.keys != keys {
             // Never reinterpret a queued press after a profile or USB change.
             self.shortcuts.registry.discard_pending();
+            self.shortcuts.waiting.retain(|w| w.media_owner.is_none());
             self.shortcuts.media_row.keys = keys;
             self.shortcuts.media_row.owner = owner;
         }
     }
-    pub(in crate::ui) fn media_unavailable(&self, pid: u16) -> Vec<String> {
-        let row = &self.shortcuts.media_row;
-        if row.owner.as_ref().is_none_or(|(unit, _)| unit.pid != pid) {
-            return vec![];
-        }
-        (58..=68)
-            .map(|usage| Chord { usage, mods: 0 })
-            .filter(|k| !row.keys.contains(k) || self.shortcuts.registry.errors.contains_key(k))
-            .map(|k| k.label())
-            .collect()
+
+    pub(super) fn current_media_backlight(&self, owner: &(Unit, String), link: &Link) -> bool {
+        let pid = owner.0.pid;
+        self.shortcuts.media_row.owner.as_ref() == Some(owner)
+            && self.media_owner().as_ref() == Some(owner)
+            && self.hardware.allows_lighting(pid)
+            && self.backlight_pid(pid) == Some(pid)
+            && !self.assigned_shortcut(link.chord)
+            && matches!(
+                self.shortcuts.media_row.action(link.chord),
+                Some(Media::Keyboard(action))
+                    if link.action == Destination::Backlight { model: pid, action }
+            )
     }
-    pub(super) fn run_media_shortcut(&mut self, ctx: &Context, key: Chord, at: std::time::Instant) {
+
+    fn media_backlight(
+        &mut self,
+        ctx: &Context,
+        key: Chord,
+        at: PressTime,
+        owner: (Unit, String),
+        action: backlight::Action,
+    ) {
+        // A panel refresh can still be reading the preceding key's result.
+        // Use the same short-lived, arrival-checked queue as device links.
+        let model = owner.0.pid;
+        let action = Destination::Backlight { model, action };
+        if !self.hardware.allows_lighting(model) {
+            return;
+        }
+        if self.scene_ready() && self.shortcuts.waiting.is_empty() {
+            self.run_shortcut(ctx, key, action, DevicePress::Key(at), None);
+        } else if self.shortcuts.waiting.len() < 16 {
+            self.shortcuts.waiting.push_back(Waiting {
+                at,
+                link: Link {
+                    chord: key,
+                    enabled: true,
+                    action,
+                },
+                targets: Targets::capture(self),
+                media_owner: Some(owner),
+            });
+        }
+    }
+
+    /// A saved preference alone does not mean the row is active.
+    pub(in crate::ui) fn media_unavailable(&self, pid: u16) -> Option<Vec<String>> {
+        let row = &self.shortcuts.media_row;
+        if row.owner.as_ref()?.0.pid != pid {
+            return None;
+        }
+        Some(
+            (58..=68)
+                .filter(|&usage| {
+                    function_row::media_shortcut(PRODUCTS[&pid].model, usage).is_some()
+                })
+                .map(|usage| Chord { usage, mods: 0 })
+                .filter(|k| !row.keys.contains(k) || self.shortcuts.registry.errors.contains_key(k))
+                .map(|k| k.label())
+                .collect(),
+        )
+    }
+    pub(super) fn run_media_shortcut(&mut self, ctx: &Context, key: Chord, at: PressTime) {
         let row = &self.shortcuts.media_row;
         let Some(action) = row.action(key) else {
             return;
         };
-        let Some((unit, _)) = &row.owner else { return };
-        let pid = unit.pid;
-        if self.media_owner() != row.owner
-            || !self.shortcuts.registry.registered(key)
-            || at.elapsed() > crate::hotkeys::TRIGGER_LIFETIME
-        {
+        let Some(owner) = &row.owner else { return };
+        let pid = owner.0.pid;
+        if self.media_owner() != row.owner || !self.shortcuts.registry.registered(key) {
             return;
         }
         #[cfg(target_os = "linux")]
         let portal = {
-            use crate::hotkeys::wayland::{self, Kind};
-            let kind = if matches!(action, Media::Keyboard(_)) {
-                Kind::Lighting
-            } else {
-                Kind::Media
-            };
+            use crate::hotkeys::wayland;
+            let Some(kind) = row.route(key) else { return };
             if wayland::session() && !self.shortcuts.registry.approved(key, kind) {
                 return;
             }
             self.shortcuts.registry.portal(key)
         };
+        if at.elapsed() > crate::hotkeys::TRIGGER_LIFETIME {
+            return;
+        }
         if let Media::Keyboard(action) = action {
-            if self.scene_ready() && !self.hardware.lighting_disabled {
-                self.run_shortcut(
-                    ctx,
-                    key,
-                    Destination::Backlight { model: pid, action },
-                    at,
-                    None,
-                );
-            }
+            self.media_backlight(ctx, key, at, owner.clone(), action);
             return;
         }
         if row.pending.is_some() {
@@ -196,6 +272,87 @@ impl App {
 mod tests {
     use super::*;
     use crate::product::{Preference, preference_key};
+
+    #[test]
+    fn pro_type_requires_explicit_route_approval_an_awake_keyboard_and_no_competing_row()
+    -> anyhow::Result<()> {
+        use crate::product::function_row::DesktopKey;
+        let dir = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.hardware.inventory_current = true;
+        let wired = 0x277;
+        let receiver = 0x27b;
+        let blade = 0x2b7;
+        let mut preference = |pid| {
+            let set = app.library.products.entry(pid).or_default();
+            let name = set.selected.clone();
+            let label = "Function Key Primary";
+            set.preferences.entry(name.clone()).or_default().insert(
+                preference_key("Customize", label, label),
+                Preference::Choice("Multimedia Keys".into()),
+            );
+            name
+        };
+        let profile = preference(wired);
+        let blade_profile = preference(blade);
+        for pid in [wired, receiver, blade] {
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"keyboard", 1));
+        }
+        app.hardware.connected = vec![wired, blade];
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        assert!(app.approve_media(wired, profile.clone(), true));
+        app.refresh_media_row();
+        assert_eq!(app.shortcuts.media_row.keys.len(), 10);
+        let f4 = Chord { usage: 61, mods: 0 };
+        assert_eq!(
+            app.shortcuts.media_row.action(f4),
+            Some(Media::Desktop(DesktopKey::Mail))
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            app.shortcuts.media_row.route(f4),
+            Some(crate::hotkeys::wayland::Kind::Productivity)
+        );
+        assert_eq!(app.media_unavailable(wired), Some(vec![]));
+        assert!(app.approve_media(blade, blade_profile, true));
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        app.hardware.connected = vec![receiver];
+        let slots = |awake| {
+            crate::pairing::Inventory::read(&mut unsynapsed_engine::simulation::receiver(
+                receiver,
+                [2, 1, 0, 0x9a, awake, 2, 0x7b],
+            ))
+        };
+        app.hardware.receiver_slots.insert(receiver, slots(1)?);
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        assert!(app.approve_media(receiver, profile, true));
+        app.refresh_media_row();
+        assert_eq!(
+            app.shortcuts.media_row.action(f4),
+            Some(Media::Desktop(DesktopKey::Mail))
+        );
+        app.hardware.receiver_slots.insert(receiver, slots(0)?);
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        app.hardware.connected.push(wired);
+        app.refresh_media_row();
+        assert_eq!(app.shortcuts.media_row.owner.as_ref().unwrap().0.pid, wired);
+        app.hardware.receiver_slots.insert(receiver, slots(1)?);
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        app.hardware.connected = vec![receiver];
+        app.hardware.receiver_slots.clear();
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn only_an_explicit_choice_reserves_media_keys_on_a_live_blade() -> anyhow::Result<()> {
@@ -239,6 +396,53 @@ mod tests {
             Some(Media::Keyboard(backlight::Action::Up))
         );
         assert!(!app.shortcuts.media_row.keys.contains(&key(12)));
+
+        // Use the idle test worker's no-op ID to simulate a pending read.
+        // No system shortcuts are registered and no control is opened.
+        app.pending = Some(app.worker.submit(Job::StopPairing)?);
+        app.media_backlight(
+            &ctx,
+            key(11),
+            PressTime::now(),
+            (unit, name.clone()),
+            backlight::Action::Up,
+        );
+        app.pending = None;
+        let waiting = app.shortcuts.waiting.front().unwrap();
+        assert!(waiting.still_assigned(&app));
+        assert!(app.global_links().is_empty());
+        assert!(!app.current_media_backlight(&(unit, "Another profile".into()), &waiting.link));
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"internal", 2));
+        assert!(!waiting.still_assigned(&app));
+        app.refresh_media_row();
+        assert!(app.shortcuts.waiting.is_empty());
+
+        app.hardware.arrivals.insert(pid, unit);
+        app.hardware.lighting_excluded.insert(unit.folder());
+        app.refresh_media_row();
+        assert_eq!(app.shortcuts.media_row.keys.len(), 9);
+        assert_eq!(
+            app.shortcuts.media_row.action(key(9)),
+            Some(Media::Screen(true))
+        );
+        assert_eq!(app.shortcuts.media_row.action(key(10)), None);
+        app.hardware.lighting_excluded.clear();
+        #[cfg(windows)]
+        {
+            use crate::catalog::dynamic_lighting::Owner;
+            for owner in [Owner::Windows, Owner::Unverified] {
+                app.hardware.owners.insert(pid, owner);
+                app.refresh_media_row();
+                assert_eq!(app.shortcuts.media_row.keys.len(), 9);
+                assert_eq!(app.shortcuts.media_row.action(key(11)), None);
+            }
+            app.hardware.owners.insert(pid, Owner::App);
+        }
+        app.refresh_media_row();
+        assert_eq!(app.shortcuts.media_row.keys.len(), 11);
+
         assert!(app.save_global_links(vec![Link {
             chord: key(2),
             action: Destination::Cycle {
@@ -256,7 +460,10 @@ mod tests {
         app.hardware.arrivals.clear();
         app.refresh_media_row();
         assert!(app.shortcuts.media_row.keys.is_empty());
+        assert!(app.media_unavailable(pid).is_none());
         app.hardware.arrivals.insert(pid, unit);
+        app.refresh_media_row();
+        assert_eq!(app.media_unavailable(pid).unwrap().len(), 3);
         app.library
             .products
             .get_mut(&pid)

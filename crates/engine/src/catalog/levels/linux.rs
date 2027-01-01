@@ -1,5 +1,5 @@
 //! PulseAudio, PipeWire's Pulse server or native PipeWire. Connect only to this user's
-//! local socket. Device-page rows require a matching ALSA USB endpoint.
+//! local socket. Match a physical ALSA USB adapter or verified Blade port.
 //! A microphone shortcut targets the default physical ALSA input.
 use super::*;
 use anyhow::bail;
@@ -15,6 +15,7 @@ use std::{
 const NORMAL: f32 = 65536.;
 #[path = "pipewire.rs"]
 mod pipewire;
+pub(super) use pipewire::clients;
 
 pub(super) fn local_socket(relative: &str) -> Result<String> {
     let uid = unsafe { libc::geteuid() };
@@ -171,6 +172,7 @@ fn row(
         adapter,
         index,
         Channel {
+            usb: Default::default(),
             id,
             label,
             levels,
@@ -178,10 +180,31 @@ fn row(
         },
     ))
 }
+fn blade_row(
+    entry: &Value,
+    ports: &[(outputs::Key, surround::blade::Port)],
+) -> Option<(String, u32, Channel)> {
+    let name = entry["name"].as_str()?;
+    let port = surround::blade::verified(ports, outputs::key(name))?;
+    if !name.starts_with("alsa_output.pci-")
+        || !port.pulse_name(entry["active_port"].as_str()?.as_bytes())
+    {
+        return None;
+    }
+    let (id, index, mut c) = row(entry, Flow::Playback, |card| Some(format!("blade:{card}")))?;
+    c.id.push_str(&format!(":{port:?}"));
+    Some((id, index, c))
+}
+
 fn query(pid: u16, flow: Flow) -> Result<Vec<(u32, Channel)>> {
     if pipewire::needed() {
+        // A PipeWire node alone cannot prove which analog jack is active.
+        if surround::blade::supported(pid) {
+            return Ok(Vec::new());
+        }
         return pipewire::query(pid, flow);
     }
+    let ports = surround::blade::playback_ports(pid, flow)?;
     let scope = if flow == Flow::Playback {
         "sinks"
     } else {
@@ -191,7 +214,11 @@ fn query(pid: u16, flow: Flow) -> Result<Vec<(u32, Channel)>> {
     let mut found = Vec::new();
     let mut physical_id = None;
     for entry in entries {
-        if let Some((id, index, channel)) = row(&entry, flow, |card| physical(card, pid)) {
+        let matched = match &ports {
+            Some(ports) => blade_row(&entry, ports),
+            None => row(&entry, flow, |card| physical(card, pid)),
+        };
+        if let Some((id, index, channel)) = matched {
             ensure!(
                 physical_id.as_ref().is_none_or(|previous| previous == &id),
                 "Choose one USB audio device of this model"
@@ -341,9 +368,40 @@ fn default_endpoint(flow: Flow) -> Result<String> {
     .context("No default audio device")?
     .to_owned())
 }
+// Only identify the receiver here. Its physical headset state is unknown
+// until a platform-specific, verified presence probe exists.
+fn hs80_card(card: u32) -> bool {
+    let Ok(path) = Path::new("/sys/class/sound")
+        .join(format!("card{card}/device"))
+        .canonicalize()
+    else {
+        return false;
+    };
+    for parent in path.ancestors() {
+        let Ok(vid) = std::fs::read_to_string(parent.join("idVendor")) else {
+            continue;
+        };
+        return vid.trim().eq_ignore_ascii_case("1b1c")
+            && std::fs::read_to_string(parent.join("idProduct"))
+                .is_ok_and(|pid| pid.trim().eq_ignore_ascii_case("0a97"));
+    }
+    false
+}
+
 pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
+    endpoints_with_receivers(flow, false).map(|(endpoints, _)| endpoints)
+}
+
+pub(super) fn automatic_endpoints(flow: Flow) -> Result<outputs::UnverifiedEndpoints> {
+    endpoints_with_receivers(flow, true)
+}
+
+fn endpoints_with_receivers(
+    flow: Flow,
+    check_receivers: bool,
+) -> Result<outputs::UnverifiedEndpoints> {
     if pipewire::needed() {
-        return pipewire::endpoints(flow);
+        return pipewire::endpoints_with_receivers(flow, check_receivers);
     }
     let rows: Vec<Value> = serde_json::from_slice(&pactl(&[
         "list",
@@ -352,6 +410,7 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             Flow::Capture => "sources",
         },
     ])?)?;
+    let mut receivers = std::collections::BTreeSet::new();
     let list = rows
         .into_iter()
         .filter_map(|row| {
@@ -365,28 +424,38 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             {
                 return None;
             }
-            let label = row["description"].as_str().unwrap_or(name);
-            let pid = name
+            let label = outputs::node_description(name, row["description"].as_str());
+            let card = name
                 .starts_with(match flow {
                     Flow::Playback => "alsa_output.",
                     Flow::Capture => "alsa_input.",
                 })
-                .then(|| card_id(&row).and_then(adapter).map(|a| a.0))
+                .then(|| card_id(&row))
                 .flatten();
-            Some((name.to_owned(), label.to_owned(), pid))
+            if check_receivers && card.is_some_and(hs80_card) {
+                receivers.insert(name.to_owned());
+            }
+            let pid = card.and_then(adapter).map(|a| a.0);
+            Some((name.to_owned(), label, pid))
         })
         .collect();
-    Ok((default_endpoint(flow)?, list))
+    Ok(((default_endpoint(flow)?, list), receivers))
 }
-pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
+pub(super) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
     if pipewire::needed() {
-        return pipewire::switch_endpoint(flow, current, target);
+        return pipewire::switch_endpoint(flow, current, target, before_write);
     }
     let (active, devices) = endpoints(flow)?;
     ensure!(
         active == current && devices.iter().any(|(n, _, _)| n == target),
         "Audio devices changed."
     );
+    before_write()?;
     pactl(&[
         match flow {
             Flow::Playback => "set-default-sink",
@@ -438,6 +507,40 @@ pub(super) fn sampling(pid: u16, edit: Option<&rates::Edit>) -> Result<rates::Fo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blade_volume_follows_only_verified_active_ports_and_rejects_jack_changes() {
+        use surround::blade::Port::*;
+        let name = "alsa_output.pci-0000_00_1f.3.analog-stereo";
+        let key = outputs::key(name);
+        let mut entry = serde_json::json!({"index":42,"name":name,"properties":{"alsa.card":"2"},
+            "active_port":"analog-output-speaker","volume":{"mono":{"value":32768}},"channel_map":"mono","mute":false});
+        let port = (key, Speakers);
+        let (_, index, before) = blade_row(&entry, &[port]).unwrap();
+        assert_eq!(
+            (index, before.percent(), before.muted),
+            (42, Some(50), Some(false))
+        );
+        for ports in [
+            vec![],
+            vec![(key, Headphones)],
+            vec![port, (key, Headphones)],
+            vec![port, ([3; 32], Speakers)],
+        ] {
+            assert!(blade_row(&entry, &ports).is_none());
+        }
+        entry["active_port"] = "analog-output-headphones".into();
+        assert!(blade_row(&entry, &[port]).is_none());
+        let (_, _, after) = blade_row(&entry, &[(key, Headphones)]).unwrap();
+        assert!(
+            Edit {
+                before,
+                change: Change::Mute(true)
+            }
+            .verify(&after)
+            .is_err()
+        );
+    }
 
     #[test]
     fn pipewire_pcm_card_requires_an_unambiguous_physical_endpoint() {

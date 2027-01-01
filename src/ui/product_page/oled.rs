@@ -90,14 +90,14 @@ impl Preview {
                     };
                 }
                 if let Some(at) = &mut self.paused {
-                    ui.add(Slider::new(at, 0..=n - 1).show_value(false));
+                    ui.add(numeric_slider(at, 0..=n - 1, |field| {
+                        field.show_value(false)
+                    }));
                 }
                 ui.label(trf!("Frame {0} of {1}", index + 1, n));
-                ui.add(
-                    DragValue::new(&mut self.art.interval)
-                        .range(33..=1000)
-                        .suffix(" ms"),
-                );
+                ui.add(numeric_drag(&mut self.art.interval, 33..=1000, |field| {
+                    field.suffix(" ms")
+                }));
             });
             if self.paused.is_none() {
                 ui.ctx()
@@ -297,12 +297,9 @@ impl Editor {
             return None;
         }
         if self.kind.count() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Slot"));
-                for i in 0..self.kind.count() {
-                    ui.selectable_value(&mut self.index, i, (i + 1).to_string());
-                }
-            });
+            ui.label(tr("Slot"));
+            let slots: Vec<_> = (0..self.kind.count()).collect();
+            preset_choices(ui, &mut self.index, &slots, |i| (i + 1).to_string());
         }
         let slot = self.slot();
         let mut job = None;

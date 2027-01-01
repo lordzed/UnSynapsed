@@ -4,11 +4,13 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use eframe::emath::GuiRounding;
 
+mod dashboard;
 mod language;
 #[cfg(any(test, target_os = "macos"))]
-mod mac_permissions;
+pub(super) mod mac_permissions;
 mod preferences;
-pub(crate) use preferences::DesktopStartup;
+pub(crate) use preferences::{DesktopStartup, ImportTarget};
+pub(super) use preferences::{WorkspaceRepair, WorkspaceSave};
 #[cfg(target_os = "linux")]
 pub(super) use preferences::{desktop_exec, personal_entry};
 mod tabs;
@@ -19,20 +21,27 @@ pub(super) struct Desktop {
     #[cfg(target_os = "linux")]
     pub(super) raptor_jump: Option<bool>,
     #[cfg(target_os = "linux")]
+    raptor_origin: Option<Location>,
+    #[cfg(target_os = "linux")]
     wayland_setup: wayland::Setup,
     back: Vec<Location>,
     forward: Vec<Location>,
+    arriving: bool,
     pub(super) positions: std::collections::BTreeMap<u16, product_page::Position>,
-    collapsed: [bool; 2],
+    arranging: bool,
     // A saved shortcut may point to a card inside a longer, scrollable page.
     reveal_card: Option<Screen>,
     pub message: Option<String>,
+    // A stopped fan rule can need immediate attention even when a different
+    // dialog, editor or muted notification owns the ordinary status text.
+    pub(super) cooling_alerts: std::collections::VecDeque<String>,
     pub(super) guide: Option<guides::Guide>,
     pub hide_notices: bool,
     prefs: preferences::State,
     pub games_open: bool,
     pub game_filter: String,
     pub scanned: bool,
+    pub mouse_unavailable: bool,
     pub assignment: bool,
     pub buttons: assignment::List,
     pub navigator: assignment::Navigator,
@@ -190,15 +199,57 @@ fn device_tiles(browser: &hardware::Browser) -> Vec<Tile> {
 }
 
 #[derive(PartialEq, Eq)]
-struct Location {
+pub(super) struct Location {
+    pub(super) workspace: Option<crate::catalog::units::Unit>,
+    source: Option<(u16, u16, games::Source)>,
     #[cfg(target_os = "linux")]
     raptor: Option<crate::catalog::display::Target>,
     page: Screen,
     device: Option<product_page::Position>,
     macro_tab: usize,
+    games: Option<games::Browse>,
+}
+
+impl Location {
+    pub(super) fn available(&self, app: &App) -> bool {
+        if self.workspace != app.devices.current.map(|(unit, _)| unit) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(target) = &self.raptor {
+            return app.hardware.raptors.usb.contains(target);
+        }
+        self.source.is_none_or(|(model, pid, source)| {
+            app.inventory_available()
+                && source.confirmed()
+                && (self.page.group() != Workspace::Mouse || (app.online && app.pid == pid))
+                && app
+                    .hardware
+                    .connected
+                    .iter()
+                    .filter(|&&id| id == pid)
+                    .count()
+                    == 1
+                && source == games::Source::capture(app, model, pid)
+        })
+    }
 }
 
 impl Desktop {
+    pub(super) fn exchange_history(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.back, &mut other.back);
+        std::mem::swap(&mut self.forward, &mut other.forward);
+    }
+    pub(super) fn destination(&self, forward: bool) -> Option<&Location> {
+        if forward {
+            self.forward.last()
+        } else {
+            self.back.last()
+        }
+    }
+    pub(super) fn discard_destination(&mut self, forward: bool) {
+        self.history(forward).0.pop();
+    }
     fn history(&mut self, forward: bool) -> (&mut Vec<Location>, &mut Vec<Location>) {
         if forward {
             (&mut self.forward, &mut self.back)
@@ -213,8 +264,22 @@ impl App {
         let device = (self.page == Screen::Product)
             .then(|| self.product.position())
             .flatten();
+        let endpoint = device
+            .and_then(|d| PRODUCTS.get(&d.pid).map(|p| (p.model, d.pid)))
+            .or_else(|| match self.page.group() {
+                Workspace::Mouse if self.online => Some((WIRED, self.pid)),
+                Workspace::Dock => Some((DOCK, DOCK)),
+                _ => None,
+            });
         Location {
+            workspace: self.devices.current.map(|(unit, _)| unit),
+            source: endpoint.and_then(|(model, pid)| {
+                self.hardware.arrival(pid)?;
+                let source = games::Source::capture(self, model, pid);
+                Some((model, pid, source))
+            }),
             page: self.page,
+            games: self.game_location(),
             #[cfg(target_os = "linux")]
             raptor: device
                 .filter(|p| p.pid == crate::catalog::display::FAST)
@@ -227,7 +292,7 @@ impl App {
             },
         }
     }
-    fn keep_position(&mut self) -> Location {
+    pub(super) fn keep_position(&mut self) -> Location {
         let current = self.location();
         if let Some(pos) = current.device {
             self.desk.positions.insert(pos.pid, pos);
@@ -236,6 +301,11 @@ impl App {
     }
     pub(super) fn remember_location(&mut self) {
         let current = self.keep_position();
+        if !self.desk.arriving {
+            self.remember(current);
+        }
+    }
+    fn remember(&mut self, current: Location) {
         if self.desk.back.last() != Some(&current) {
             if self.desk.back.len() == 256 {
                 self.desk.back.remove(0);
@@ -243,6 +313,20 @@ impl App {
             self.desk.back.push(current);
         }
         self.desk.forward.clear();
+    }
+    // The destination editor has its own last page. Opening it should add
+    // only the page we just left to the shared window history.
+    pub(super) fn enter_workspace(
+        &mut self,
+        origin: Option<Location>,
+        open: impl FnOnce(&mut Self),
+    ) {
+        if let Some(origin) = origin {
+            self.remember(origin);
+            self.desk.arriving = true;
+        }
+        open(self);
+        self.desk.arriving = false;
     }
     pub(super) fn go(&mut self, page: Screen) {
         if page == Screen::Dashboard && self.devices.current.is_some() {
@@ -261,11 +345,13 @@ impl App {
         let page = parent;
         if self.page != page {
             self.remember_location();
+            self.leave_profile_games();
             self.product.close_assignment();
             self.reset_assignment_link();
             self.product.stop_previews();
             self.product.oled.leave();
             self.page = page;
+            self.desk.arranging = false;
             self.desk.assignment = false;
             self.desk.buttons.close();
             self.desk.more = false;
@@ -293,12 +379,15 @@ impl App {
         if self.report.showing() || self.audio_route.recovery_dialog(ctx) {
             return;
         }
-        let Some(message) = self.desk.message.as_ref().map(notice) else {
+        let alert = self.desk.cooling_alerts.front();
+        let Some(message) = alert.or(self.desk.message.as_ref()).map(notice) else {
             return;
         };
+        let cooling = alert.is_some();
         let bounds = ctx.content_rect();
         let mut read = false;
-        let m = Modal::new(Id::new("info")).show(ctx, |ui| {
+        let id = if cooling { "cooling-alert" } else { "info" };
+        let m = Modal::new(Id::new(id)).show(ctx, |ui| {
             ui.set_width((bounds.width() - 62.).clamp(200., 420.));
             heading(ui, crate::APP_NAME);
             ScrollArea::vertical()
@@ -311,6 +400,9 @@ impl App {
                     ui.label(message);
                     ui.add_space(5.);
                 });
+            if cooling {
+                return command(ui, tr("Close")).clicked();
+            }
             let review = self.mouse_review();
             if review.is_some()
                 || self.switch_report_prompt()
@@ -337,6 +429,17 @@ impl App {
             }
             command(ui, tr("Close")).clicked()
         });
+        if cooling {
+            if m.inner {
+                self.desk.cooling_alerts.pop_front();
+            }
+            return;
+        }
+        if m.inner
+            && let Some(message) = &self.desk.message
+        {
+            self.game_keys.acknowledge_release(message);
+        }
         if read || m.inner || m.should_close() {
             self.desk.message = None;
         }
@@ -347,43 +450,43 @@ impl App {
         }
     }
     pub(super) fn jump(&mut self, forward: bool) {
-        if self.defer_assignment(assignment::Leave::Back(forward)) {
+        if self.desk.destination(forward).is_none()
+            || self.defer_assignment(assignment::Leave::Back(forward))
+        {
             return;
         }
         if self.recorder.is_some() || self.editor.game_take.is_some() {
             return;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let (history, _) = self.desk.history(forward);
-            while let Some(target) = history.last().and_then(|l| l.raptor.as_ref()) {
-                if !self.hardware.raptors.usb.contains(target) {
-                    history.pop();
-                    continue;
-                }
-                if self.hardware.raptor.as_ref() != Some(target) {
-                    let target = target.clone();
-                    self.switch_raptor(target, Some(forward));
-                    return;
-                }
-                break;
+        while let Some(target) = self.desk.destination(forward) {
+            if target.workspace != self.devices.current.map(|(unit, _)| unit) {
+                self.change_device(units::Destination::History(target.workspace, forward));
+                return;
             }
+            if target.available(self) {
+                self.jump_here(forward, None);
+                return;
+            }
+            self.desk.discard_destination(forward);
         }
-        if self.devices.current.is_some()
-            && self
-                .desk
-                .history(forward)
-                .0
-                .last()
-                .is_some_and(|l| l.page == Screen::Dashboard)
+    }
+    pub(super) fn jump_here(&mut self, forward: bool, origin: Option<Location>) {
+        #[cfg(target_os = "linux")]
+        if let Some(target) = self
+            .desk
+            .destination(forward)
+            .and_then(|l| l.raptor.as_ref())
+            && self.hardware.raptor.as_ref() != Some(target)
         {
-            self.change_device(units::Destination::Primary(None));
+            let target = target.clone();
+            self.desk.raptor_origin = origin;
+            self.switch_raptor(target, Some(forward));
             return;
         }
-        self.finish_jump(forward);
+        self.finish_jump(forward, origin);
     }
-    fn finish_jump(&mut self, forward: bool) {
-        let current = self.keep_position();
+    fn finish_jump(&mut self, forward: bool, origin: Option<Location>) {
+        let current = origin.unwrap_or_else(|| self.keep_position());
         let (history, opposite) = self.desk.history(forward);
         if let Some(location) = history.pop() {
             opposite.push(current);
@@ -392,7 +495,9 @@ impl App {
             self.product.stop_previews();
             self.product.oled.leave();
             self.desk.reveal_card = None;
+            self.desk.arranging = false;
             self.page = location.page;
+            self.restore_game_location(location.games);
             if let Some(pos) = location.device {
                 #[cfg(target_os = "linux")]
                 if let Some(target) = location.raptor
@@ -421,7 +526,8 @@ impl App {
         if history.last().and_then(|l| l.raptor.as_ref()) != Some(target) {
             return false;
         }
-        self.finish_jump(forward);
+        let origin = self.desk.raptor_origin.take();
+        self.finish_jump(forward, origin);
         true
     }
     pub(super) fn header(&mut self, ui: &mut Ui) {
@@ -444,12 +550,12 @@ impl App {
         );
         if drag.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
-        } else if drag.drag_started() {
+        } else if primary_pointer(&drag) && drag.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         for i in 0..3 {
             let b = rect(o, w - 144. + 48. * i as f32, 0., 48., 39.);
-            let res = hit(ui, b, ("window", i));
+            let res = self.window_button(hit(ui, b, ("window", i)), i, max);
             if res.hovered() {
                 ui.painter().rect_filled(
                     b,
@@ -491,38 +597,54 @@ impl App {
         }
         for i in 0..2 {
             let c = o + vec2(18. + i as f32 * 40., 60.);
-            let res = hit(
-                ui,
-                Rect::from_center_size(c, Vec2::splat(30.)),
-                ("history", i),
-            );
-            let available = if i == 0 {
-                !self.desk.back.is_empty()
+            let col = if self.desk.destination(i == 1).is_some() {
+                let res = icon_button(
+                    hit(
+                        ui,
+                        Rect::from_center_size(c, Vec2::splat(30.)),
+                        ("history", i),
+                    ),
+                    if i == 0 {
+                        tr("Navigate back")
+                    } else {
+                        tr("Navigate forward")
+                    },
+                );
+                if res.clicked() {
+                    self.jump(i == 1);
+                }
+                if res.hovered() { GREEN } else { INK }
             } else {
-                !self.desk.forward.is_empty()
-            };
-            let col = if !available {
                 EDGE
-            } else if res.hovered() {
-                GREEN
-            } else {
-                INK
             };
             let dx = if i == 0 { 2.5 } else { -2.5 };
             for dy in [-5., 5.] {
                 ui.painter()
                     .line_segment([c + vec2(dx, dy), c - vec2(dx, 0.)], Stroke::new(2., col));
             }
-            if res.clicked() {
-                self.jump(i == 1);
-            }
         }
         self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
-        if hit(ui, rect(o, 83., 45., 30., 30.), "refresh")
-            .on_hover_text(match self.page {
-                Screen::Macro => tr("Refresh the macro library"),
-                Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-                _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
+        let refresh = hit(
+            ui,
+            rect(o, 83., 45., 30., 30.),
+            ("refresh", self.page, self.hardware.selected),
+        );
+        let label = match self.page {
+            Screen::Macro => tr("Refresh the macro library"),
+            Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
+            _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
+        };
+        refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
+        if refresh
+            .on_hover_ui(|ui| {
+                ui.label(label);
+                if self.page == Screen::Dashboard && self.devices.current.is_none() {
+                    ui.weak(format!(
+                        "{} > {}",
+                        tr("Devices & Modules"),
+                        tr("Scan paired Bluetooth")
+                    ));
+                }
             })
             .clicked()
         {
@@ -581,7 +703,22 @@ impl App {
         };
         let language = self.language_menu(ui, o + vec2(w - 145., 60.));
         let center = o + vec2(w / 2., 60.);
+        let bridge = self.bridge_busy();
+        let count = usize::from(self.surround.is_some())
+            + usize::from(self.audio_route.active())
+            + usize::from(self.meter_active())
+            + usize::from(bridge)
+            + usize::from(self.freyja.active())
+            + usize::from(self.mixer.session.is_some())
+            + usize::from(self.keyboard_block_status().is_some());
+        let count = count + usize::from(!self.app_audio.is_empty());
         let width = (language.left() - center.x - 12.) * 2.;
+        let width = if count > 0 {
+            let reserved = o.x + 135. + SESSION_ICON_WIDTH * count as f32;
+            width.min(((center.x - reserved) * 2.).max(32.))
+        } else {
+            width
+        };
         let galley = input_line(ui, &title, 14., width, SOFT);
         let title_rect = Rect::from_center_size(center, galley.size());
         if galley.elided {
@@ -592,68 +729,81 @@ impl App {
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(135., 60.);
-        let count = usize::from(self.surround.is_some())
-            + usize::from(self.audio_route.active())
-            + usize::from(self.freyja.active())
-            + usize::from(self.mixer.session.is_some())
-            + usize::from(self.keyboard_block_status().is_some());
-        #[cfg(target_os = "linux")]
-        let count = count + usize::from(!self.app_audio.is_empty());
-        let wide = title_rect.left() - start.x > 115. * count as f32;
-        if self.freyja.active() {
-            if stop_session(
-                ui,
-                start,
-                wide,
-                tr("Haptics"),
-                tr("Stop audio pulses and close the playback monitor"),
-            ) {
-                self.freyja.stop();
+        // Reserve every icon before adding translated captions. Leave four
+        // points between each caption and the next icon's 14-point radius.
+        let mut room = title_rect.left() - start.x - SESSION_ICON_WIDTH * count as f32;
+        let mut stop = |id, label: &str, hint: &str| {
+            let width = (17. + text_width(ui, label, 13.) + 4. + 14.).max(115.);
+            let extra = width - SESSION_ICON_WIDTH;
+            let wide = room >= extra;
+            let clicked = stop_session(ui, start, id, wide, label, hint);
+            start.x += SESSION_ICON_WIDTH;
+            if wide {
+                start.x += extra;
+                room -= extra;
             }
-            start.x += if wide { 115. } else { 36. };
+            clicked
+        };
+        if bridge && stop("bridge", "Chroma Link", tr("Stop lighting bridge")) {
+            self.stop_bridge();
         }
-        if let Some(s) = &self.mixer.session {
-            if stop_session(
-                ui,
-                start,
-                wide,
+        if self.meter_active() && stop("meter", tr("Audio Meter"), tr("Stop Audio Meter")) {
+            self.stop_meter();
+        }
+        if self.freyja.active()
+            && stop(
+                "haptics",
+                tr("Haptics"),
+                if self.freyja.game_active() {
+                    tr("Stop game haptics")
+                } else if self.freyja.impact_active().is_some() {
+                    tr("Stop impact pulses")
+                } else {
+                    tr("Stop audio pulses and close the playback monitor")
+                },
+            )
+        {
+            let game = self.freyja.game_active();
+            self.freyja.stop();
+            self.hardware.message = if game {
+                "Game haptics stopped."
+            } else {
+                "Audio pulses stopped."
+            }
+            .into();
+        }
+        if let Some(s) = &self.mixer.session
+            && stop(
+                "mixer",
                 if s.started() {
                     tr("Mixer live")
                 } else {
                     tr("Opening…")
                 },
                 tr("Stop Stream Mixer and close audio inputs"),
-            ) {
-                s.stop();
-            }
-            start.x += if wide { 115. } else { 36. };
+            )
+        {
+            s.stop();
         }
-        if self.audio_route.active() {
-            if stop_session(
-                ui,
-                start,
-                wide,
-                tr("Surround"),
-                tr("Stop audio preview or routing"),
-            ) {
-                self.audio_route.stop();
-            }
-            start.x += if wide { 115. } else { 36. };
+        if self.audio_route.active()
+            && stop("route", tr("Surround"), tr("Stop audio preview or routing"))
+        {
+            self.audio_route.stop();
         }
         if let Some(s) = &self.surround {
             let label = if !s.opened() {
                 tr("Opening…")
+            } else if s.mode == crate::catalog::levels::surround::Mode::Sidetone {
+                tr("Local sidetone")
             } else if s.mode == crate::catalog::levels::surround::Mode::Mic {
                 tr("Mic preview")
             } else {
                 tr("Surround")
             };
-            if stop_session(ui, start, wide, label, tr("Stop audio preview or routing")) {
+            if stop("surround", label, tr("Stop audio preview or routing")) {
                 s.stop();
             }
-            start.x += if wide { 115. } else { 36. };
         }
-        #[cfg(target_os = "linux")]
         if !self.app_audio.is_empty() {
             let label = if self
                 .app_audio
@@ -667,27 +817,28 @@ impl App {
             } else {
                 tr("App audio")
             };
-            if stop_session(ui, start, wide, label, tr("Stop audio processing for apps")) {
+            if stop("apps", label, tr("Stop audio processing for apps")) {
                 for s in self.app_audio.values() {
                     s.stop();
                 }
             }
-            start.x += if wide { 115. } else { 36. };
         }
         if let Some((label, hint)) = self.keyboard_block_status()
-            && stop_session(ui, start, wide, label, &hint)
+            && stop("keyboard", label, &hint)
         {
             self.stop_keyboard_blocks();
         }
         for (i, s) in ["grid", "gear", "home"].into_iter().enumerate() {
             let c = o + vec2(w - 108. + i as f32 * 44., 60.);
             self.artwork.symbol(ui, s, c, [26., 18., 20.][i]);
-            if hit(
-                ui,
-                Rect::from_center_size(c, Vec2::splat(29.)),
-                ("utility", i),
+            if icon_button(
+                hit(
+                    ui,
+                    Rect::from_center_size(c, Vec2::splat(29.)),
+                    ("utility", i),
+                ),
+                tr(["Devices & Modules", "Settings", "Local profiles"][i]),
             )
-            .on_hover_text(tr(["Devices & Modules", "Settings", "Local profiles"][i]))
             .clicked()
             {
                 self.go([Screen::Devices, Screen::Settings, Screen::Profiles][i]);
@@ -783,9 +934,11 @@ impl App {
             );
             if group == Workspace::Mouse && self.supports_onboard() {
                 self.artwork.symbol(ui, "memory", o + vec2(333., 101.), 18.);
-                if hit(ui, rect(o, 320., 87., 26., 28.), "onboard")
-                    .on_hover_text(tr("Onboard profiles"))
-                    .clicked()
+                if icon_button(
+                    hit(ui, rect(o, 320., 87., 26., 28.), "onboard"),
+                    tr("Onboard profiles"),
+                )
+                .clicked()
                 {
                     self.open_onboard();
                 }
@@ -795,7 +948,7 @@ impl App {
             }
             self.artwork
                 .symbol(ui, "help", o + vec2(w - 21., 101.), 20.);
-            if hit(ui, rect(o, w - 32., 90., 22., 22.), "help").clicked() {
+            if icon_button(hit(ui, rect(o, w - 32., 90., 22., 22.), "help"), tr("Help")).clicked() {
                 let help = if group == Workspace::Dock {
                     tr(
                         "Choose a dock profile to review its lighting before writing it. Change a single control to save just that setting.",
@@ -823,7 +976,7 @@ impl App {
             }
         }
     }
-    pub(super) fn mouse_charge(&self) -> Option<(u8, bool)> {
+    pub(super) fn mouse_charge(&self) -> Option<crate::catalog::Battery> {
         if self.stopped {
             None
         } else if self.online {
@@ -865,8 +1018,9 @@ impl App {
         }
     }
 
-    pub(super) fn draw_charge(ui: &Ui, at: Pos2, power: Option<(u8, bool)>) -> Rect {
-        let (level, charging) = power.map_or((None, false), |(n, c)| (Some(n), c));
+    pub(super) fn draw_charge(ui: &Ui, at: Pos2, power: Option<crate::catalog::Battery>) -> Rect {
+        let (level, charging) =
+            power.map_or((None, false), |(n, c)| (Some(n), c.active() == Some(true)));
         let n = level.map_or_else(|| "—".to_owned(), |n| format!("{n}%"));
         let label = text(ui, at - vec2(14., 0.), Align2::RIGHT_CENTER, n, 14., INK);
         let color = if level.is_some() { GREEN } else { EDGE };
@@ -893,28 +1047,16 @@ impl App {
 
     pub(super) fn overview(&mut self, ui: &mut Ui) {
         let w = ui.available_width();
-        let tile = (w - 120.) / 4.;
         let o = ui.cursor().min;
-        let mut y = 14.;
-        let mut devices = device_tiles(&self.hardware);
-        devices.extend(
-            self.devices
-                .cards
-                .iter()
-                .map(|card| Tile::Unit(card.unit, card.pid)),
-        );
-        devices.extend(
-            self.wifi
-                .lights
-                .iter()
-                .enumerate()
-                .map(|(i, light)| Tile::Product(light.pid, Some(i))),
-        );
-        let modules: [Tile; MODULES.len()] = std::array::from_fn(Tile::Module);
+        let mut y = self.dashboard_toolbar(ui, o, w);
+        let board = dashboard::Board::new(self, w, ui.ctx().zoom_factor());
+        let tile = board.tile;
+        let columns = board.columns;
+        let mut change = None;
         for (section, label) in [tr("DEVICES"), tr("MODULES")].into_iter().enumerate() {
             let b = rect(o, 30., y, 160., 27.);
             let at = b.left_center() + vec2(5., 0.);
-            let open = !self.desk.collapsed[section];
+            let open = !self.dashboard_layout().collapsed[section];
             let d = if open { vec2(0., 3.) } else { vec2(3., 0.) };
             let e = vec2(d.y, -d.x) * 1.6;
             ui.painter().add(Shape::convex_polygon(
@@ -923,18 +1065,20 @@ impl App {
                 Stroke::NONE,
             ));
             label_at(ui, o, 50., y + 13., label);
-            if hit(ui, b, label).clicked() {
-                self.desk.collapsed[section] = open;
+            let toggle = hit(ui, b, ("dashboard-section", section));
+            toggle.widget_info(|| {
+                WidgetInfo::selected(WidgetType::Button, toggle.enabled(), open, label)
+            });
+            if toggle.clicked() {
+                let mut next = self.dashboard_layout().clone();
+                next.collapsed[section] = open;
+                self.save_dashboard_layout(next);
             }
             y += 32.;
             if !open {
                 continue;
             }
-            let items = if section == 0 {
-                devices.as_slice()
-            } else {
-                modules.as_slice()
-            };
+            let items = &board.sections[section];
             if items.is_empty() {
                 let hint = if self.scan.is_some() {
                     tr("Scanning for devices…")
@@ -945,16 +1089,18 @@ impl App {
                 y += 44.;
                 continue;
             }
-            for (slot, &item) in items.iter().enumerate() {
+            for (slot, card) in items.iter().enumerate() {
+                let item = card.tile;
                 let r = rect(
                     o,
-                    30. + (tile + 20.) * (slot % 4) as f32,
-                    y + (slot / 4) as f32 * 240.,
+                    30. + (tile + 20.) * (slot % columns) as f32,
+                    y + (slot / columns) as f32 * 240.,
                     tile,
                     220.,
                 );
-                let response = hit(ui, r, ("dashboard", item));
                 ui.painter().rect_filled(r, 5, PANEL);
+                let (response, movement) = board.response(ui, r, section, slot);
+                change = change.or(movement);
                 if response.hovered() {
                     border(ui, r, 5, GREEN);
                 }
@@ -998,14 +1144,16 @@ impl App {
                         }
                         None => None,
                     };
-                    let title = if let Some(&(model, ..)) = art {
+                    let title = if let Some(name) = light.and_then(|l| self.wifi.lights.alias(l)) {
+                        name.to_owned()
+                    } else if let Some(&(model, ..)) = art {
                         peer.map_or_else(
                             || device_title(PRODUCTS[&model].name),
                             |c| device_title(&c.title()),
                         )
                     } else {
                         let name = product.map_or(tr("Unknown device"), |p| p.name);
-                        match items[slot] {
+                        match card.tile {
                             #[cfg(target_os = "linux")]
                             Tile::Raptor(index) => raptor_title(index),
                             _ => peer.map_or_else(|| name.to_uppercase(), |c| c.title()),
@@ -1020,6 +1168,9 @@ impl App {
                         },
                         |l| trf!("Saved Wi-Fi light · {0}", l.suffix()),
                     );
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, response.enabled(), &title)
+                    });
                     let image = card_content(
                         ui,
                         &response,
@@ -1047,8 +1198,11 @@ impl App {
                             GREEN,
                         );
                     }
-                    if response.clicked() {
-                        match items[slot] {
+                    if !board.arranging {
+                        card.pairing_menu(self, &response);
+                    }
+                    if !board.arranging && response.clicked() {
+                        match card.tile {
                             #[cfg(target_os = "linux")]
                             Tile::Raptor(index) => self.open_raptor(index),
                             Tile::Unit(unit, pid) => {
@@ -1072,6 +1226,9 @@ impl App {
                         ("macro", Screen::Macro),
                     ][i];
                     self.artwork.symbol(ui, icon, center, 101.);
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, response.enabled(), tr(MODULES[i]))
+                    });
                     let title = ui.painter().layout(
                         tr(MODULES[i]).to_string(),
                         FontId::proportional(14.),
@@ -1083,7 +1240,7 @@ impl App {
                         title,
                         INK,
                     );
-                    if response.clicked() {
+                    if !board.arranging && response.clicked() {
                         if i == 0 {
                             self.wifi.open = true;
                         } else {
@@ -1092,9 +1249,43 @@ impl App {
                     }
                 }
             }
-            y += 240. * items.len().div_ceil(4) as f32 - if section == 0 { 5. } else { 0. };
+            y += 240. * items.len().div_ceil(columns) as f32 - if section == 0 { 5. } else { 0. };
+        }
+        if let Some(change) = change {
+            board.save(self, change);
+            ui.ctx().request_repaint();
         }
         ui.allocate_space(vec2(w, y));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::ui) fn usb_access_command(ui: &mut Ui, name: Option<String>, setup: String) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(name) = name {
+                ui.label(name);
+            }
+            let copied = ui.make_persistent_id("copied");
+            let now = ui.input(|i| i.time);
+            if command(ui, tr("Copy setup command")).clicked() {
+                ui.ctx().copy_text(setup.clone());
+                ui.data_mut(|d| d.insert_temp(copied, now + 3.));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(3));
+            }
+            if ui
+                .data(|d| d.get_temp::<f64>(copied))
+                .is_some_and(|end| end > now)
+            {
+                ui.colored_label(GREEN, tr("Copied"));
+            }
+        });
+        ui.collapsing(tr("Review command"), |ui| {
+            ui.add(
+                Label::new(RichText::new(setup).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -1105,53 +1296,25 @@ impl App {
         extra: Option<crate::catalog::units::access::Permission>,
     ) {
         use crate::catalog::units::access;
-        fn show_command(ui: &mut Ui, name: Option<String>, setup: String) {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(name) = name {
-                    ui.label(name);
-                }
-                let copied = ui.make_persistent_id("copied");
-                let now = ui.input(|i| i.time);
-                if command(ui, tr("Copy setup command")).clicked() {
-                    ui.ctx().copy_text(setup.clone());
-                    ui.data_mut(|d| d.insert_temp(copied, now + 3.));
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs(3));
-                }
-                if ui
-                    .data(|d| d.get_temp::<f64>(copied))
-                    .is_some_and(|end| end > now)
-                {
-                    ui.colored_label(GREEN, tr("Copied"));
-                }
-            });
-            ui.collapsing(tr("Review command"), |ui| {
-                ui.add(
-                    Label::new(RichText::new(setup).monospace())
-                        .wrap()
-                        .selectable(true),
-                );
-            });
-        }
         ui.push_id(pid, |ui| {
             let label = format!("{} · 1532:{pid:04X}", PRODUCTS[&pid].name);
             if let Some(access::Permission::WholeUsb(rule)) = extra {
                 ui.label(label);
                 caption(ui, tr("Linux provides no control interface for this keyboard. This rule gives apps in your desktop session access to the entire USB device, including key input."));
-                show_command(ui, None, rule);
+                Self::usb_access_command(ui, None, rule);
             } else {
-                show_command(ui, Some(label), setup);
+                Self::usb_access_command(ui, Some(label), setup);
                 if let Some(access::Permission::DpiButtons(rule)) = extra {
                     ui.collapsing(tr("DPI button access"), |ui| {
                         caption(ui, tr("Only needed for local playback. This also lets apps in your desktop session read keystrokes from this mouse model."));
-                        ui.push_id("dpi", |ui| show_command(ui, None, rule));
+                        ui.push_id("dpi", |ui| Self::usb_access_command(ui, None, rule));
                     });
                 }
             }
             if let Some(pairing) = access::pairing_commands(pid) {
                 ui.collapsing(tr("Pairing permissions"), |ui| {
                     caption(ui, tr("Only needed to pair a device. This also lets apps in your desktop session read keystrokes and mouse input from this receiver."));
-                    ui.push_id("pairing", |ui| show_command(ui, None, pairing));
+                    ui.push_id("pairing", |ui| Self::usb_access_command(ui, None, pairing));
                 });
             }
         });
@@ -1231,9 +1394,11 @@ impl App {
     }
 
     fn game_header(&mut self, ui: &mut Ui, o: Pos2) {
-        if hit(ui, rect(o, 7., 85., 31., 32.), "add-game")
-            .on_hover_text(tr("Add a game or program"))
-            .clicked()
+        if icon_button(
+            hit(ui, rect(o, 7., 85., 31., 32.), "add-game"),
+            tr("Add a game or program"),
+        )
+        .clicked()
         {
             self.edit_game(None);
         }
@@ -1246,9 +1411,11 @@ impl App {
             INK,
         );
         self.artwork.symbol(ui, "games", o + vec2(59., 102.), 19.);
-        if hit(ui, rect(o, 42., 85., 31., 32.), "game-device")
-            .on_hover_text(tr("Scan for installed games"))
-            .clicked()
+        if icon_button(
+            hit(ui, rect(o, 42., 85., 31., 32.), "game-device"),
+            tr("Scan for installed games"),
+        )
+        .clicked()
         {
             self.scan_games(ui.ctx());
         }
@@ -1291,6 +1458,9 @@ impl App {
         match self.page {
             Screen::LinkedDevices => {
                 self.linked_devices(ui);
+                if self.profile_games_active() {
+                    return;
+                }
                 if !self.has_profile_target(Target::Mouse) {
                     self.polling_devices(ui);
                     return;
@@ -1310,7 +1480,7 @@ impl App {
                             .hint_text("game.exe, another.exe"),
                     );
                     ui.label(tr("Polling rate in game"));
-                    let supported = self.hardware.mouse_rates(self.pid);
+                    let supported = self.mouse_rates();
                     let selected = self.p.edit_rate(self.pid, true);
                     if let Some(hz) =
                         hardware::rate_choices(ui, supported, u16::MAX, Some(*selected))
@@ -1478,6 +1648,9 @@ impl App {
             ui.collapsing("MIT", |ui| {
                 ui.label(include_str!("../../LICENSE"));
             });
+            ui.collapsing("Corsair HS80 MAX", |ui| {
+                ui.label(include_str!("../../docs/hs80-protocol-notice.txt"));
+            });
             ui.collapsing(tr("Headphone audio measurements"), |ui| {
                 ui.label("Bill Gardner and Keith Martin, HRTF Measurements of a KEMAR Dummy-Head Microphone. Copyright 1994 MIT Media Laboratory.");
             });
@@ -1492,7 +1665,20 @@ impl App {
         });
     }
 }
-fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) -> bool {
+pub(super) fn icon_button(response: Response, label: &str) -> Response {
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), label));
+    response.on_hover_text(label)
+}
+
+const SESSION_ICON_WIDTH: f32 = 36.;
+fn stop_session(
+    ui: &mut Ui,
+    center: Pos2,
+    id: &'static str,
+    wide: bool,
+    label: &str,
+    hint: &str,
+) -> bool {
     let mut area = Rect::from_center_size(center, Vec2::splat(28.));
     if wide {
         let label = text(
@@ -1505,7 +1691,7 @@ fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) 
         );
         area = area.union(label);
     }
-    let button = hit(ui, area, ("session-stop", center.x.to_bits())).on_hover_text(hint);
+    let button = icon_button(hit(ui, area, ("session-stop", id)), hint);
     let color = if button.hovered() {
         Color32::WHITE
     } else {
@@ -1563,8 +1749,12 @@ fn card_content(
     }
 }
 
-pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
-    let resp = hit(ui, b, ("section", t));
+pub(super) fn tab(ui: &mut Ui, b: Rect, id: impl AsIdSalt, t: &str, current: bool) -> bool {
+    // Several destinations share a caption, even within one language.
+    let resp = hit(ui, b, ("section", id));
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, resp.enabled(), current, t)
+    });
     if current {
         ui.painter().rect_filled(b, 16, GREEN);
     }
@@ -1632,7 +1822,13 @@ fn page_tabs(
     let mut action = None;
     let mut x = start;
     for (page, title, width) in visible {
-        if tab(ui, rect(o, x, 87., width, 28.), title, current == page) {
+        if tab(
+            ui,
+            rect(o, x, 87., width, 28.),
+            page,
+            title,
+            current == page,
+        ) {
             action = Some(page);
         }
         x += width + 20.;
@@ -1642,7 +1838,11 @@ fn page_tabs(
         menu.menu_button(RichText::new("•••").size(14.), |ui| {
             ui.set_max_width(240.);
             for (page, title) in hidden {
-                if ui.selectable_label(current == page, title).clicked() {
+                if ui
+                    .push_id(page, |ui| ui.selectable_label(current == page, title))
+                    .inner
+                    .clicked()
+                {
                     action = Some(page);
                     ui.close();
                 }
@@ -1656,6 +1856,140 @@ fn page_tabs(
 mod tests {
     use super::*;
     use crate::worker::Inventory;
+
+    fn header_frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+        crate::ui::offscreen_frame(
+            ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 940.)),
+                events,
+                ..Default::default()
+            },
+            |ui| app.header(ui),
+        )
+    }
+
+    fn click(pos: Pos2, pressed: bool) -> Event {
+        crate::ui::test_input::button(pos, PointerButton::Primary, pressed)
+    }
+
+    #[test]
+    fn switching_pages_between_press_and_release_does_not_activate_a_different_devices_tab() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::Games);
+        let out = header_frame(&ctx, &mut app, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr("DEVICES") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        header_frame(&ctx, &mut app, vec![Event::PointerMoved(pos)]);
+        header_frame(&ctx, &mut app, vec![click(pos, true)]);
+        app.go(Screen::Settings);
+        header_frame(&ctx, &mut app, vec![click(pos, false)]);
+        assert_eq!(app.page, Screen::Settings);
+    }
+
+    #[test]
+    fn title_drag_requires_an_uninterrupted_primary_press() {
+        use crate::ui::test_input::button;
+        for mixed in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let start = pos2(1080., 19.);
+            header_frame(&ctx, &mut app, vec![Event::PointerMoved(start)]);
+            if mixed {
+                header_frame(
+                    &ctx,
+                    &mut app,
+                    vec![button(start, PointerButton::Secondary, true)],
+                );
+            }
+            header_frame(&ctx, &mut app, vec![click(start, true)]);
+            let out = header_frame(
+                &ctx,
+                &mut app,
+                vec![Event::PointerMoved(start + vec2(40., 0.))],
+            );
+            assert_eq!(
+                out.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::StartDrag),
+                !mixed
+            );
+        }
+    }
+
+    #[test]
+    fn translated_session_captions_fit_before_the_next_stop_button() {
+        use crate::catalog::levels::{
+            Flow::Capture,
+            surround::{Mode, Session},
+        };
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mut monitor = Session::simulated_monitor(0x560, Default::default());
+        monitor.mode = Mode::Sidetone;
+        app.surround = Some(monitor);
+        app.app_audio
+            .insert(Capture, Session::simulated_app_mic(0x555).into());
+        for language in Language::ALL {
+            language.labels(|| {
+                configure_fonts(&ctx);
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 600.)),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.header(ui);
+                        let area = |id: &str| {
+                            ctx.read_response(ui.id().with(("session-stop", id)))
+                                .unwrap()
+                                .rect
+                        };
+                        let first = area("surround");
+                        let next = area("apps");
+                        assert!(
+                            first.width() > 28. && first.right() < next.left(),
+                            "{language:?} {first:?} {next:?}"
+                        );
+                    },
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn releasing_stop_does_not_close_another_session_that_moved_into_its_place() {
+        use crate::catalog::levels::{Flow::Capture, surround::Session};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.surround = Some(Session::simulated_monitor(0x560, Default::default()));
+        app.app_audio
+            .insert(Capture, Session::simulated_app_mic(0x555).into());
+        let pos = pos2(135., 60.);
+        header_frame(&ctx, &mut app, vec![Event::PointerMoved(pos)]);
+        header_frame(&ctx, &mut app, vec![click(pos, true)]);
+        app.surround = None;
+        header_frame(&ctx, &mut app, vec![click(pos, false)]);
+        assert!(app.app_audio[&Capture].opened());
+        header_frame(&ctx, &mut app, vec![click(pos, true)]);
+        let out = header_frame(&ctx, &mut app, vec![click(pos, false)]);
+        assert!(!app.app_audio[&Capture].opened());
+        assert!(out.platform_output.events.iter().any(|e| {
+            let info = e.widget_info();
+            info.typ == WidgetType::Button
+                && info.label.as_deref() == Some(tr("Stop audio processing for apps"))
+        }));
+    }
 
     fn labels(ctx: &Context, app: &mut App) -> Vec<String> {
         crate::ui::offscreen_frame(
@@ -2127,7 +2461,11 @@ mod tests {
         let ctx = Context::default();
         style::configure(&ctx);
         let mut app = App::workspace(&ctx);
-        app.desk.collapsed[1] = true;
+        let dir = tempfile::tempdir().unwrap();
+        app.test_desktop(&dir);
+        let mut layout = app.dashboard_layout().clone();
+        layout.collapsed[1] = true;
+        assert!(app.save_dashboard_layout(layout));
         let profile = "A long selected profile that cannot fit on a single dashboard card";
         // Exercise every catalog picture plus the BlackWidow V3 Mini and
         // BlackShark V3 X receiver routes, which use their wired models' art.
@@ -2142,16 +2480,20 @@ mod tests {
                 .or_default()
                 .selected = profile.into();
             for (width, scale, power) in [
-                (920., 0.71875, Some((100, true))),
-                (1280., 1., Some((100, false))),
+                (
+                    920.,
+                    0.71875,
+                    Some((100, crate::catalog::Charge::Known(true))),
+                ),
+                (1280., 1., Some((100, crate::catalog::Charge::Known(false)))),
                 (1280., 1.25, None),
-                (1280., 1.5, Some((0, true))),
-                (1280., 2., Some((100, true))),
+                (1280., 1.5, Some((0, crate::catalog::Charge::Known(true)))),
+                (1280., 2., Some((100, crate::catalog::Charge::Known(true)))),
             ] {
                 let meter = product.battery_control().is_some() || pid == WIRED;
                 app.online = true;
                 app.snap.battery = power.map(|(level, _)| level);
-                app.snap.charging = power.is_some_and(|(_, charging)| charging);
+                app.snap.charging = power.map(|(_, c)| c).unwrap_or_default();
                 app.hardware.refresh(
                     Ok(Inventory {
                         usb: vec![pid],
@@ -2234,7 +2576,7 @@ mod tests {
             Ok(Inventory {
                 usb: vec![DOCK],
                 paired_routes: [DOCK].into(),
-                battery: [(DOCK, (100, true))].into(),
+                battery: [(DOCK, (100, crate::catalog::Charge::Known(true)))].into(),
                 ..Default::default()
             }),
             false,
@@ -2243,7 +2585,7 @@ mod tests {
         app.online = true;
         app.snap.battery = Some(100);
         for active in [false, true, false] {
-            app.snap.charging = active;
+            app.snap.charging = crate::catalog::Charge::Known(active);
             assert_eq!(bolts(&app), if active { 2 } else { 0 });
         }
         app.snap.battery = None;
@@ -2285,6 +2627,17 @@ mod tests {
             )
         };
         let home = frame(&mut app, vec![]);
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+        let hover = vec![Event::PointerMoved(pos2(98., 60.))];
+        frame(&mut app, hover.clone());
+        frame(&mut app, hover.clone());
+        let tip = frame(&mut app, hover);
+        assert!(tip.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.text() == "Devices & Modules > Scan paired Bluetooth"
+        )));
+        assert!(app.pending.is_none());
+        frame(&mut app, vec![Event::PointerGone]);
         for label in [
             "GAMER ROOM",
             "WI-FI LIGHTS",

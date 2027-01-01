@@ -1,5 +1,5 @@
 //! Fixed, interleaved Float32 storage for AUHAL input and output.
-//! https://developer.apple.com/documentation/audiotoolbox/audiounitrender(_:_:_:_:_:_:)
+//! <https://developer.apple.com/documentation/audiotoolbox/audiounitrender(_:_:_:_:_:_:)>
 use super::audio;
 
 // At most 1 MiB of samples even for the explicit 16-channel loopback.
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn varying_capture_sizes_use_one_aligned_allocation() {
-        for channels in (2..=8).chain([16]) {
+        for channels in (2..=8).chain([12, 16]) {
             let mut input = Input::new(4096, channels).unwrap();
             let mut fixed = None;
             for frames in [512, 128, 4096, 1, 913, 17, 4096] {

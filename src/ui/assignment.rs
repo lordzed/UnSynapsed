@@ -8,7 +8,100 @@ mod navigator;
 pub(super) use list::{List, Row};
 pub(super) use navigator::{Extra, Navigator, Pick, Tab};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SaveKind {
+    Device,
+    Local,
+    Draft,
+}
+
+/// The drawer reserves 221 × 39 points. Let the longer action use spare
+/// width, then wrap within its own button instead of growing past the rail.
+pub(super) fn save_actions(ui: &mut Ui, kind: SaveKind, enabled: bool) -> (bool, Response) {
+    let label = match kind {
+        SaveKind::Device => tr("SAVE"),
+        SaveKind::Local => tr("SAVE LOCALLY"),
+        SaveKind::Draft => tr("SAVE DRAFT"),
+    };
+    let cancel = tr("CANCEL");
+    ui.horizontal(|ui| {
+        let gap = 6.;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().button_padding = vec2(5., 2.);
+        let width = ui.available_width() - gap;
+        let cancel_width = (text_width(ui, cancel, 12.) + 14.).clamp(68., 88.);
+        let button = |text| Button::new(RichText::new(text).size(12.)).wrap();
+        let cancelled = ui.add_sized([cancel_width, 32.], button(cancel)).clicked();
+        let response = ui
+            .push_id(label, |ui| {
+                let button = if kind == SaveKind::Draft {
+                    button(label)
+                } else {
+                    Button::new(RichText::new(label).size(12.).color(if enabled {
+                        BLACK
+                    } else {
+                        SOFT
+                    }))
+                    .wrap()
+                    .fill(if enabled { GREEN } else { TILE })
+                };
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.add_sized([width - cancel_width, 32.], button)
+                })
+                .inner
+            })
+            .inner;
+        (cancelled, response)
+    })
+    .inner
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_footer_displays_both_actions_in_every_language() {
+    let old = Language::current();
+    let ctx = Context::default();
+    for &lang in Language::ALL {
+        lang.activate();
+        configure_fonts(&ctx);
+        for kind in [SaveKind::Device, SaveKind::Local, SaveKind::Draft] {
+            let bounds = Rect::from_min_size(pos2(40., 40.), vec2(221., 39.));
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                let mut footer = child(ui, bounds, "binding-save");
+                let (cancelled, response) = save_actions(&mut footer, kind, false);
+                assert!(!cancelled && !response.enabled());
+                assert!(
+                    bounds.expand(1.).contains_rect(response.rect),
+                    "{lang:?} {:?}",
+                    response.rect
+                );
+            });
+            let mut labels = 0;
+            for s in frame.shapes {
+                if let Shape::Text(t) = s.shape {
+                    assert!(
+                        !t.galley.elided
+                            && bounds.expand(1.).contains_rect(t.visual_bounding_rect()),
+                        "{lang:?} {}",
+                        t.galley.text()
+                    );
+                    labels += 1;
+                }
+            }
+            assert_eq!(labels, 2);
+        }
+    }
+    old.activate();
+}
+
+pub(super) fn wheel_step(key: u16) -> bool {
+    matches!(key as u8, 9 | 10)
+}
+
 pub(super) fn mouse_kind(key: u16, kind: ActionKind) -> bool {
+    if kind.is_turbo() && wheel_step(key) {
+        return false;
+    }
     let Some(menu) = crate::product::defaults::mouse_menu(key) else {
         return kind == ActionKind::SavedSetting;
     };
@@ -109,7 +202,15 @@ impl Drawer<'_> {
                 let o = r.min;
                 ui.painter().rect_filled(rect(o, 1., 1., 290., 35.), 3, BG);
                 if !app.desk.navigator.searching {
-                    let title = input_line(ui, self.title, 13., 210., INK);
+                    let mut job = text::LayoutJob::simple(
+                        self.title.into(),
+                        FontId::proportional(13.),
+                        INK,
+                        210.,
+                    );
+                    job.halign = Align::Center;
+                    job.wrap.max_rows = 2;
+                    let title = ui.painter().layout_job(job);
                     if title.elided {
                         ui.interact(
                             rect(o, 39., 0., 214., 35.),
@@ -118,8 +219,8 @@ impl Drawer<'_> {
                         )
                         .on_hover_text(self.title);
                     }
-                    ui.painter()
-                        .galley(o + vec2(146., 18.) - title.size() * 0.5, title, INK);
+                    let y = 18. - title.size().y * 0.5;
+                    ui.painter().galley(o + vec2(146., y), title, INK);
                     text(
                         ui,
                         o + vec2(273., 18.),
@@ -211,6 +312,13 @@ pub(super) fn scroll_label(right: bool) -> String {
     )
 }
 
+const REPEAT_SCROLL: &[(u16, &str)] = &[
+    (9, "Repeat Scroll Up"),
+    (10, "Repeat Scroll Down"),
+    (104, "Repeat Scroll Left"),
+    (105, "Repeat Scroll Right"),
+];
+
 /// Return a request for the reviewed desktop action without encoding a
 /// speculative mouse function in the hardware binding.
 pub(super) fn mouse_output(
@@ -222,7 +330,14 @@ pub(super) fn mouse_output(
     use ActionKind::*;
     let mut request = None;
     let basic = matches!(b.kind, Mouse | TurboMouse);
-    let name = if basic {
+    let repeat = kinds.contains(&TurboMouse);
+    let preset = repeat
+        && b.kind == TurboMouse
+        && b.count == Binding::REPEAT_RATE
+        && REPEAT_SCROLL.iter().any(|&(v, _)| v == b.value);
+    let name = if preset {
+        label(REPEAT_SCROLL, b.value)
+    } else if basic {
         label(MICE, b.value)
     } else {
         b.kind.label()
@@ -233,11 +348,27 @@ pub(super) fn mouse_output(
         .truncate()
         .show_ui(ui, |ui| {
             for &(v, t) in MICE {
-                if ui.selectable_label(basic && b.value == v, tr(t)).clicked() {
-                    if !basic {
+                if ui
+                    .selectable_label(basic && !preset && b.value == v, tr(t))
+                    .clicked()
+                {
+                    if !basic || preset {
                         *b = Binding::new(Mouse);
                     }
                     b.value = v;
+                }
+            }
+            if repeat {
+                for &(value, name) in REPEAT_SCROLL {
+                    if ui
+                        .selectable_label(preset && b.value == value, tr(name))
+                        .clicked()
+                    {
+                        *b = Binding {
+                            value,
+                            ..Binding::new(TurboMouse)
+                        };
+                    }
                 }
             }
             if can_trigger {
@@ -271,16 +402,57 @@ pub(super) fn mouse_output(
                 }
             }
         });
-    if matches!(b.kind, Mouse | TurboMouse) && kinds.contains(&TurboMouse) {
+    if b.kind == TurboMouse || b.kind == Mouse && repeat {
         toggle_turbo(ui, b, Mouse, TurboMouse);
     }
     request
 }
+pub(super) fn turbo_key_limit() -> &'static str {
+    tr("A Turbo key won't fit in this onboard slot. Choose a shortcut or a Turbo mouse action.")
+}
+
 pub(super) fn toggle_turbo(ui: &mut Ui, b: &mut Binding, plain: ActionKind, repeat: ActionKind) {
     let mut turbo = b.kind == repeat;
     if ui.checkbox(&mut turbo, tr("Enable Turbo")).changed() {
         b.kind = if turbo { repeat } else { plain };
-        b.count = b.count.max(1);
+        b.count = if turbo { Binding::REPEAT_RATE } else { 1 };
+    }
+}
+
+pub(super) fn repeat_controls(ui: &mut Ui, b: &mut Binding, local: bool, pulse: bool) {
+    if pulse
+        && matches!(
+            b.kind,
+            ActionKind::Shortcut
+                | ActionKind::Mouse
+                | ActionKind::TurboMouse
+                | ActionKind::TurboKey
+        )
+    {
+        caption(
+            ui,
+            tr("Turbo needs a button you can hold. A wheel step only triggers once."),
+        );
+        return;
+    }
+    if !b.kind.is_turbo() {
+        return;
+    }
+    ui.add(numeric_drag(
+        &mut b.count,
+        1..=if local { 30 } else { 50 },
+        |field| field.suffix(format!(" {}", tr("/ sec"))),
+    ));
+    let ms = b.repeat_period_ms();
+    if !local && ms * u16::from(b.count) != 1000 && b.count > 0 {
+        caption(
+            ui,
+            trf!(
+                "Stored as {0} ms per repeat (about {1}/s).",
+                ms,
+                format!("{:.2}", 1000. / f64::from(ms))
+            ),
+        );
     }
 }
 // An isolated picker reuses the physical diagrams in the Macro module.
@@ -296,12 +468,34 @@ pub(super) struct MapPick<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn turbo_rate_only_changes_on_a_primary_drag() {
+        let binding = Binding {
+            kind: ActionKind::TurboMouse,
+            count: 10,
+            ..Binding::default()
+        };
+        crate::ui::test_input::assert_primary_field(binding, "10", |ui, draft| {
+            repeat_controls(ui, draft, false, false)
+        });
+    }
+
+    #[test]
     fn hardware_cycle_is_kept_on_application_button_but_not_a_wheel_pulse() {
         assert!(mouse_kind(128, ActionKind::Profile));
         assert!(mouse_kind(384, ActionKind::Profile));
         assert!(mouse_kind(14, ActionKind::Profile));
         assert!(!mouse_kind(9, ActionKind::Profile));
         assert!(!mouse_kind(266, ActionKind::HyperShift));
+        for kind in [ActionKind::TurboKey, ActionKind::TurboMouse] {
+            for layer in [0, 256] {
+                for key in [9, 10] {
+                    assert!(!mouse_kind(key + layer, kind));
+                }
+                for key in [3, 52, 53] {
+                    assert!(mouse_kind(key + layer, kind));
+                }
+            }
+        }
         assert!(mouse_kind(106, ActionKind::WheelMode));
     }
 }

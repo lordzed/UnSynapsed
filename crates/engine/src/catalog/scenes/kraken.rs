@@ -27,15 +27,17 @@ fn read(l: &mut Link, register: [u8; 2]) -> Result<u8> {
     Ok(v)
 }
 
-fn set(l: &mut Link, register: [u8; 2], value: u8) -> Result<()> {
+fn set(l: &mut Link, register: [u8; 2], value: u8, record: impl FnOnce()) -> Result<()> {
     ensure!(l.pid == HUB, "Unexpected headset lighting target");
     let [class, op] = register;
-    let sent = l.request(TX, class, op, 1, &[value]);
-    if read(l, register)? != value {
-        sent?;
-        bail!("Lighting changed during verification")
-    }
-    Ok(())
+    verified_set(l, TX, (class, op), &[value], |l| {
+        record();
+        ensure!(
+            read(l, register)? == value,
+            "Lighting changed during verification"
+        );
+        Ok(())
+    })
 }
 
 fn ready(l: &mut Link) -> Result<()> {
@@ -199,7 +201,7 @@ impl Stream {
         l: &mut Link,
         program: &Program,
         now: Duration,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal> + Copy,
         scale: u8,
         full: bool,
     ) -> Result<()> {
@@ -232,14 +234,12 @@ impl Stream {
             return Ok(());
         }
         if self.phase == Phase::Idle {
-            self.phase = Phase::TakingMode;
-            set(l, MODE, DRIVER)?;
+            set(l, MODE, DRIVER, || self.phase = Phase::TakingMode)?;
             ensure!(
                 read(l, EFFECT)? == self.saved,
                 "Headset lighting changed. Read again"
             );
-            self.phase = Phase::TakingEffect;
-            set(l, EFFECT, CUSTOM)?;
+            set(l, EFFECT, CUSTOM, || self.phase = Phase::TakingEffect)?;
             self.phase = Phase::Playing;
             self.check(l)?;
         }
@@ -259,18 +259,25 @@ impl Stream {
         match (self.phase, mode, effect) {
             (Phase::TakingMode, 0, id) if id == self.saved => return Ok(()),
             (Phase::TakingMode | Phase::TakingEffect, DRIVER, id) if id == self.saved => {}
-            (Phase::TakingEffect | Phase::Playing, DRIVER, CUSTOM) => set(l, EFFECT, self.saved)?,
+            (Phase::TakingEffect | Phase::Playing, DRIVER, CUSTOM) => {
+                set(l, EFFECT, self.saved, || {})?
+            }
             _ => bail!("Headset or lighting changed. The current effect was left alone."),
         }
         ensure!(
             read(l, MODE)? == DRIVER && read(l, EFFECT)? == self.saved,
             "Headset or lighting changed. The current effect was left alone."
         );
-        set(l, MODE, 0)
+        set(l, MODE, 0, || {})
     }
 }
 
-fn render(program: &Program, now: Duration, peak: f32, scale: u8) -> Result<[u8; 27]> {
+fn render(
+    program: &Program,
+    now: Duration,
+    peak: impl Into<crate::meter::Signal> + Copy,
+    scale: u8,
+) -> Result<[u8; 27]> {
     let mut row = [0; 27];
     for (index, pixel) in row[..24].chunks_exact_mut(3).enumerate() {
         let (color, level) = match program {
@@ -281,7 +288,7 @@ fn render(program: &Program, now: Duration, peak: f32, scale: u8) -> Result<[u8;
                     0,
                     index,
                     None,
-                    peak,
+                    peak.into().zone(index, 8),
                 )?,
                 t.level,
             ),
@@ -447,6 +454,39 @@ mod tests {
         assert_eq!(wheels.len(), 2);
         assert_ne!(wheels[0], wheels[1]);
         assert!(h.borrow().writes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hub_desktop_rules_scale_the_studio_row_and_leave_the_headset_level_alone() -> Result<()> {
+        let unit = Unit::new(HUB, b"hub", 1);
+        let h = hub();
+        let mut p = Scope::Device(unit).run(|| player(&h, None))?;
+        p.frame()?;
+        h.borrow_mut().writes.clear();
+        let mut bank = Bank::default();
+        bank.players
+            .insert(Output::Product(PRODUCTS[&HUB].model), p);
+        adaptive::exercise_playback(unit, &mut bank)?;
+        let writes = std::mem::take(&mut h.borrow_mut().writes);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0][8..], [0; 27]);
+        assert_eq!(writes[1][8..], [255, 0, 0].repeat(9));
+        bank.stop(None, None, None)?;
+        assert_eq!(h.borrow().level, 140);
+        Ok(())
+    }
+
+    #[test]
+    fn refused_hub_setup_cannot_claim_a_matching_mode_or_selector() -> Result<()> {
+        for (command, writes) in [(MODE, 1), (EFFECT, 2)] {
+            let h = hub();
+            let mut p = player(&h, None)?;
+            p.link = matching_refusal(p.link, command);
+            assert!(p.frame().is_err());
+            let _ = p.restore();
+            assert_eq!(h.borrow().writes.len(), writes);
+        }
         Ok(())
     }
 

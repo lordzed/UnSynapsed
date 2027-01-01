@@ -32,11 +32,121 @@ pub fn supported(pid: u16) -> bool {
 pub fn host_supported(pid: u16) -> bool {
     cfg!(any(windows, target_os = "linux")) && supported(pid)
 }
+
+/// An ordinary pad shortcut must not take a pad from an active or
+/// partially stopped session. Observe all fan selectors and the accessory
+/// list. No performance change, registration, GPU probe or power override.
+pub(in crate::catalog) fn shortcut_owner(blade: &mut Link, pad: &mut Link, tx: u8) -> Result<u8> {
+    ensure!(
+        supported(blade.pid) && pad.pid == PAD,
+        "Unsupported cooling controller"
+    );
+    let ids = read_ids(blade)?;
+    let first = read_mode(blade, ids[0])?;
+    ensure!(
+        first.0 != MODE
+            && [false, true]
+                .into_iter()
+                .any(|battery| { mode(blade.pid, first.0, battery).is_ok_and(|m| !m.pad) }),
+        "Stop HyperBoost before changing cooling pad settings."
+    );
+    for id in ids.into_iter().skip(1).filter(|id| *id != 0) {
+        ensure!(
+            read_mode(blade, id)? == first,
+            "Fan modes differ. Refresh once power settles."
+        );
+    }
+    let edition = Pad::edition(pad, tx)?;
+    ensure!(
+        !Pad::listed(blade, edition)?,
+        "The cooling pad is already managed by another controller."
+    );
+    Ok(edition)
+}
+
+pub(super) fn due(elapsed: std::time::Duration) -> Result<bool> {
+    ensure!(
+        elapsed.as_secs() < 5,
+        "Temperature sampling was interrupted"
+    );
+    Ok(elapsed.as_secs() >= 1)
+}
+
+const USB: &str = "Cooling pad USB connection";
+const FIRMWARE: &str = "Firmware and laptop GPU";
+const POWER: &str = "Cooling pad power and speed";
+const LIST: &str = "Accessory list";
+const TARGET: &str = "HyperBoost cooling target";
+const REGISTER: &str = "Cooling pad registration";
+
+/// Opening this list cannot claim a device. Checks run only by the
+/// worker stay unverified until the session has actually started.
+pub fn checks(
+    pid: u16,
+    live: Option<Setting>,
+    controller: bool,
+    pad: bool,
+    running: bool,
+) -> [(&'static str, Option<bool>); 10] {
+    let verified = running.then_some(true);
+    [
+        (
+            "Controller",
+            if controller {
+                live.map(|v| v.pid == pid && !v.hyperboost_mismatch)
+            } else {
+                Some(false)
+            },
+        ),
+        (
+            "Power",
+            live.map(|v| !v.battery && v.adapter.is_some_and(enough_power)),
+        ),
+        (
+            "Fan Control",
+            live.map(|v| !v.fixed() && v.fan_warning().is_none()),
+        ),
+        (USB, Some(pad)),
+        (FIRMWARE, verified),
+        (POWER, verified),
+        (LIST, verified),
+        (TARGET, verified),
+        (REGISTER, verified),
+        (
+            "Performance Mode",
+            live.filter(|v| running || v.code == MODE)
+                .map(|v| running && v.code == MODE),
+        ),
+    ]
+}
+
+fn after<T>(stage: &str, result: Result<T>) -> Result<T> {
+    result.with_context(|| format!("Last verified HyperBoost step · {stage}"))
+}
+
+fn unchanged(blade: &mut Link, power: Power, previous: Setting) -> Result<()> {
+    ensure!(
+        previous == read_with(blade, power)?,
+        "Cooling settings changed. Refresh the system."
+    );
+    Ok(())
+}
+
+pub(in crate::catalog) fn check_host_model(pid: u16) -> Result<()> {
+    use super::super::panel;
+    for label in panel::model_labels().chain(panel::system_sku()) {
+        policy::check_model(pid, &label)?;
+    }
+    Ok(())
+}
+
 /// Explain the first controller-side reason a session cannot start.
 /// The worker also checks both live USB devices, firmware, GPU and SKU.
 pub fn blocker(pid: u16, previous: Setting) -> Option<&'static str> {
     if previous.pid != pid || !supported(pid) {
         Some("HyperBoost is unavailable for this Blade.")
+    } else if previous.hyperboost_mismatch {
+        Some(policy::MODEL_MISMATCH)
     } else if previous.code == MODE {
         Some("Check that the Blade has left HyperBoost.")
     } else if previous.battery || !previous.adapter.is_some_and(enough_power) || previous.fixed() {
@@ -50,7 +160,7 @@ pub(super) struct Boost {
     pad: Pad,
     policy: Policy,
     previous: Setting,
-    touched: [bool; 4],
+    writes: FanWrites,
     temperatures: Option<Reader>,
 }
 
@@ -89,9 +199,13 @@ impl Boost {
             !crate::TEST_SUPPORT,
             "HyperBoost is unavailable for this Blade."
         );
-        let device = Self::open_pad(blade.pid, computer, pad, units::attached_pair, || {
-            PRODUCTS[&PAD].open_controls()
-        })?;
+        check_host_model(blade.pid)?;
+        let device = after(
+            "Controller",
+            Self::open_pad(blade.pid, computer, pad, units::attached_pair, || {
+                PRODUCTS[&PAD].open_controls()
+            }),
+        )?;
         let mut boost = Self::prepare(
             blade,
             previous,
@@ -119,22 +233,16 @@ impl Boost {
         if let Some(reason) = blocker(blade.pid, previous) {
             bail!("{reason}");
         }
-        let version = blade.request(TX, 0, 0x87, 4, &[])?;
-        let policy = Policy::new(blade.pid, &version, gpu, sku)?;
-        let pad = Pad::inspect(pad)?;
-        ensure!(
-            !pad.connected(blade)?,
-            "The cooling pad is already managed by another controller."
-        );
-        ensure!(
-            previous == read_with(blade, power)?,
-            "Cooling settings changed. Refresh the system."
-        );
+        let version = after(USB, blade.request(TX, 0, 0x87, 4, &[]))?;
+        let policy = after(USB, Policy::new(blade.pid, &version, gpu, sku))?;
+        let pad = after(FIRMWARE, Pad::inspect(pad))?;
+        after(POWER, pad.available(blade))?;
+        after(LIST, unchanged(blade, power, previous))?;
         Ok(Self {
             pad,
             policy,
             previous,
-            touched: [false; 4],
+            writes: FanWrites::default(),
             temperatures: None,
         })
     }
@@ -151,20 +259,21 @@ impl Boost {
     pub(super) fn begin(&mut self, blade: &mut Link, power: Power) -> Result<Setting> {
         let mut target = self.previous;
         target.select(MODE);
-        ensure_power(blade, power, target)?;
-        self.follow(Temperatures::default())?;
-        ensure!(
-            self.previous == read_with(blade, power)?,
-            "Cooling settings changed. Refresh the system."
-        );
-        self.pad.attach(blade)?;
+        after(LIST, ensure_power(blade, power, target))?;
+        after(LIST, self.follow(Temperatures::default()))?;
+        after(TARGET, unchanged(blade, power, self.previous))?;
+        after(TARGET, self.pad.attach(blade))?;
+        after(REGISTER, self.activate(blade, power, target))
+    }
+
+    fn activate(&mut self, blade: &mut Link, power: Power, target: Setting) -> Result<Setting> {
         let pad = &mut self.pad;
         apply_modes_checked(
             blade,
             power,
             self.previous,
             target,
-            &mut self.touched,
+            &mut self.writes,
             |blade| {
                 pad.check()?;
                 ensure!(
@@ -188,7 +297,7 @@ impl Boost {
     }
 
     fn follow(&mut self, temps: Temperatures) -> Result<()> {
-        // Missing or hot sensors select the highest documented step. Do
+        // Missing or hot sensors select the highest app policy step. Do
         // not lower a pad already above it until both sensors cool down.
         let mut rpm = self.policy.rpm(temps);
         if rpm == policy::MAX_RPM {
@@ -224,7 +333,7 @@ impl Boost {
     }
 
     fn exit_mode(&self, blade: &mut Link, power: Power) -> Result<()> {
-        if !self.touched.contains(&true) {
+        if !self.writes.mode.contains(&true) {
             return Ok(());
         }
         let ids = read_ids(blade)?;
@@ -243,22 +352,48 @@ impl Boost {
         // A pair may latch only after the second fan command. If entry
         // was interrupted, only complete settings that we recognize.
         let mut restore = Vec::new();
-        for id in ids.into_iter().filter(|id| *id != 0) {
+        let mut other_preset = false;
+        for (id, touched) in ids
+            .into_iter()
+            .zip(self.writes.mode)
+            .filter(|(id, _)| *id != 0)
+        {
             let state = read_mode(blade, id)?;
-            if state == (MODE, false) {
+            if state.0 == MODE {
+                // A mirrored change is indistinguishable from an outside
+                // selection on a fan whose SET was refused or never sent.
+                ensure!(touched && !state.1, "Fan mode changed externally");
                 restore.push(id);
-            } else if state != (self.previous.code, false) && state != (target.code, false) {
-                ensure!(state.0 != MODE, "Fan mode changed externally");
-                // Another controller took ownership. Never override it.
+            } else if state != (target.code, false) {
+                other_preset = true;
             }
         }
-        for id in restore {
+        for &id in &restore {
+            ensure_power(blade, power, target)?;
+            if !self.writes.separate {
+                // Switching one selector can change both. Preserve a new
+                // preset even if it arrived during the adapter check.
+                ensure!(!other_preset, "Fan mode changed externally");
+                for peer in ids.into_iter().filter(|&p| p != 0 && p != id) {
+                    let now = read_mode(blade, peer)?;
+                    ensure!(
+                        now == (target.code, false)
+                            || (now == (MODE, false) && restore.contains(&peer)),
+                        "Fan mode changed externally"
+                    );
+                }
+            }
             match read_mode(blade, id)? {
                 (MODE, false) => {
-                    ensure_power(blade, power, target)?;
                     // A lost acknowledgement may still have lowered power.
                     // A paired EC can wait for both selectors before latching.
-                    if send_mode(blade, id, target.code, false).is_err() {
+                    let mut sent = false;
+                    if let Err(error) = send_mode(blade, id, (target.code, false), &mut sent) {
+                        // A refused selector cannot be retried through a mirror.
+                        // Other independent fans should still leave boost.
+                        if !sent && !self.writes.separate {
+                            return Err(error);
+                        }
                         settle(200);
                         ensure!(
                             matches!(read_mode(blade,id)?, (code, false)
@@ -299,6 +434,11 @@ impl Boost {
                 let _ = self.pad.set(policy::MAX_RPM);
             }
             bail!("Check that the Blade has left HyperBoost.");
+        }
+        if self.pad.needs_restore() {
+            // A refused attach can coincide with a different owner
+            // registering this same pad. Leave its cooling target alone.
+            self.pad.available(blade)?;
         }
         let pad = self.pad.restore();
         detached?;

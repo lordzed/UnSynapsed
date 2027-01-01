@@ -1,7 +1,7 @@
 //! The system headphone route needs the speaker assignments from the
 //! selected render endpoint. CPAL 0.18 requests DIRECTOUT, which has no
 //! assignments. Pass the validated GetMixFormat allocation to WASAPI intact.
-//! https://learn.microsoft.com/windows/win32/coreaudio/loopback-recording
+//! <https://learn.microsoft.com/windows/win32/coreaudio/loopback-recording>
 use super::{Endpoints, Mode, Shared, Source, Tap};
 use crate::meter::windows::{Apartment, enumerator};
 use ::windows::{
@@ -131,7 +131,7 @@ pub(super) struct Listener {
 pub(super) fn listen(id: &str, bus: &Shared) -> Result<(Listener, Tap)> {
     let meters = bus.meters.as_ref().context(CHANGED)?;
     let format = Endpoint::open(id)?.format;
-    meters.set_channels(format.layout.channels);
+    meters.set_map(format.layout.indices.map(|s| s.is_some()));
     let tap = Tap::new(format.rate);
     let listener = Listener {
         id: id.to_owned(),

@@ -4,12 +4,15 @@
 mod stream;
 use super::{Bridge, Changed, Metadata, http, tls, valid_id};
 use crate::studio::{
-    Kind, Timeline,
+    Timeline,
     layout::{Cell, Layout},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+};
 pub use stream::Session;
 
 const AREAS: &str = "/clip/v2/resource/entertainment_configuration";
@@ -101,17 +104,7 @@ fn area(r: Resource, bridge: [u8; 32]) -> Result<Area> {
 
 impl Area {
     pub fn supports(t: &Timeline) -> bool {
-        // Never interpret a device key/zone selection as a Hue channel.
-        t.layers.iter().all(|l| {
-            !l.enabled()
-                || (l.target.is_none()
-                    && l.mask.is_empty()
-                    && l.pixels.is_none()
-                    && l.kind != Kind::Battery
-                    && !l.uses_keys()
-                    && (l.kind != Kind::Audio || crate::meter::AVAILABLE))
-        }) && t.layers.iter().any(|l| l.enabled())
-            && t.validate().is_ok()
+        crate::wifi::scenes::compatible(t)
     }
     fn same_layout(&self, other: &Self) -> bool {
         self.id == other.id && self.points == other.points && self.bridge == other.bridge
@@ -134,9 +127,41 @@ impl Area {
                 .as_deref()
                 .is_some_and(|id| id.eq_ignore_ascii_case(app))
     }
+    fn confirm_action(&self, mut stream: impl Read + Write) -> Result<()> {
+        let changes = super::decode::<Changed>(&http::finish(&mut stream)?)?;
+        ensure!(
+            matches!(changes.as_slice(),[a] if a.rid==self.id && a.rtype==TYPE),
+            "Hue did not confirm the selected area"
+        );
+        Ok(())
+    }
+    fn release(
+        &self,
+        fresh: &Self,
+        app: &str,
+        start_confirmed: bool,
+        stop: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !fresh.busy {
+            return Ok(());
+        }
+        ensure!(
+            fresh.owns(app),
+            "Another controller owns this area. Its stream was left alone."
+        );
+        // When Start itself was uncertain, the preflight is our only
+        // evidence of the selected area. Do not stop a replacement layout.
+        ensure!(
+            start_confirmed || self.same_layout(fresh),
+            "The Hue area has changed. Refresh the list."
+        );
+        stop().context("The Hue Bridge did not confirm Stop")
+    }
     fn layout(&self) -> Layout {
         Layout {
             frames: true,
+            key_span: None,
+            horizontal_key_span: None,
             rows: 1,
             cols: self.points.len() as u8,
             size: [4096, 4096],
@@ -191,7 +216,7 @@ impl Bridge {
         let (mut stream, _) = tls::connect(self.ip, Some(&self.identity))?;
         http::application(&mut stream, self.ip, &self.key)
     }
-    fn action(&self, selected: &Area, start: bool) -> Result<()> {
+    fn submit_action(&self, selected: &Area, start: bool) -> Result<impl Read + Write> {
         ensure!(
             selected.bridge == self.identity.fingerprint && valid_id(&selected.id),
             "Wrong Hue bridge"
@@ -201,24 +226,14 @@ impl Bridge {
         } else {
             r#"{"action":"stop"}"#
         };
-        let r = self.request::<Changed>(&format!("{AREAS}/{}", selected.id), Some(body))?;
-        ensure!(
-            matches!(r.as_slice(),[a] if a.rid==selected.id&&a.rtype==TYPE),
-            "Hue did not confirm the selected area"
-        );
-        Ok(())
-    }
-    fn release(&self, selected: &Area, app: &str) -> Result<()> {
-        let fresh = self.current(selected)?;
-        if !fresh.busy {
-            return Ok(());
-        }
-        ensure!(
-            fresh.owns(app),
-            "Another controller owns this area. Its stream was left alone."
-        );
-        self.action(selected, false)
-            .context("The Hue Bridge did not confirm Stop")?;
-        Ok(())
+        let (mut stream, _) = tls::connect(self.ip, Some(&self.identity))?;
+        http::submit(
+            &mut stream,
+            self.ip,
+            Some(&self.key),
+            &format!("{AREAS}/{}", selected.id),
+            Some(body),
+        )?;
+        Ok(stream)
     }
 }

@@ -5,13 +5,16 @@ use super::{
     Link, TX,
     banks::{Source, Supply},
 };
+use crate::link::commands::{FAN_MODE, FAN_TARGET};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod hyperboost;
 pub mod profile;
-pub use sensors::TemperatureHistory;
+mod recovery;
+mod saver;
+pub use sensors::{Figures, Provider, Summary, TemperatureHistory};
 pub(in crate::catalog) mod sensors;
 pub mod session;
 const THERMAL: u8 = 13;
@@ -45,6 +48,8 @@ pub struct Mode {
     supply: &'static str,
     pub reference: Limits,
     pub levels: bool,
+    presets: [&'static [&'static str]; 2],
+    single_high: bool,
     pub fixed: bool,
     pub pad: bool,
     adapter: bool,
@@ -60,6 +65,39 @@ impl Mode {
     pub fn shown(&self, battery: bool) -> bool {
         !matches!((self.supply, battery), ("DC", false) | ("AC", true))
     }
+    /// The indices are both the profile values and the 0D/07 wire values.
+    /// Custom CPU Boost is distinct from selector 4 (an external power
+    /// override), battery boost in 07/8F and the paired HyperBoost mode.
+    pub fn level_names(&self, index: usize) -> &'static [&'static str] {
+        self.presets.get(index).copied().unwrap_or_default()
+    }
+    // The EC may already report High/High. Keep that pair readable and
+    // allow lowering either level. External overrides remain read-only.
+    pub fn standard_levels(&self, pair: [u8; 2]) -> bool {
+        pair.into_iter()
+            .enumerate()
+            .all(|(i, v)| usize::from(v) < self.level_names(i).len())
+    }
+    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+        self.standard_levels(pair) && !(self.single_high && pair == [2, 2])
+    }
+
+    /// Both the single-change review and the power follower must use a
+    /// permitted intermediate pair. For example, lower GPU before raising
+    /// CPU from `[1,2]` to `[2,1]` on a single-High controller.
+    fn next_levels(&self, current: [u8; 2], target: [u8; 2]) -> Result<[u8; 2]> {
+        ensure!(
+            self.standard_levels(current) && self.allows_levels(target),
+            "Invalid CPU or GPU preset"
+        );
+        if current[0] != target[0] && self.allows_levels([target[0], current[1]]) {
+            Ok([target[0], current[1]])
+        } else {
+            let next = [current[0], target[1]];
+            ensure!(self.allows_levels(next), "Invalid CPU or GPU preset");
+            Ok(next)
+        }
+    }
 }
 static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
     let mut map = BTreeMap::<u16, Vec<Mode>>::new();
@@ -73,6 +111,24 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
         };
         let flag = |x: &str| flags.split(',').any(|f| f == x);
         let pid = u16::from_str_radix(id, 16).expect("Cooling PID");
+        // The same 0D/07 value 3 means different things across models.
+        // Read, save and review it against the active processor and mode.
+        let levels = flag("levels");
+        let presets = [
+            (flag("cpu-max"), flag("cpu-boost")),
+            (flag("gpu-max"), false),
+        ]
+        .map(|(max, boost)| -> &'static [&'static str] {
+            if !levels {
+                &[]
+            } else if max {
+                &["Low", "Medium", "High", "Max"]
+            } else if boost {
+                &["Low", "Medium", "High", "Boost"]
+            } else {
+                &["Low", "Medium", "High"]
+            }
+        });
         map.entry(pid).or_default().push(Mode {
             name: match name {
                 "BatterySaver" => "Battery Saver",
@@ -87,7 +143,9 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
                 default: default.parse().unwrap(),
                 max: max.parse().unwrap(),
             },
-            levels: flag("levels"),
+            levels,
+            presets,
+            single_high: flag("single-high"),
             fixed: flag("fixed"),
             pad: flag("pad"),
             adapter: flag("adapter"),
@@ -128,8 +186,28 @@ pub struct Setting {
     /// The firmware Max fan override, where it is known to be readable.
     #[serde(default)]
     max_fan: Option<bool>,
+    /// Only the Balanced battery panel on 028C exposes this status.
+    /// Never persist it as a mode preference or accept it as an edit.
+    #[serde(skip)]
+    battery_boost: Option<bool>,
+    /// A worker-side check for a controller from another Blade generation.
+    /// Never store system identification or accept it from a saved plan.
+    #[serde(skip)]
+    hyperboost_mismatch: bool,
+    #[serde(skip)]
+    saver_verified: bool,
+}
+/// Available only with a worker observation on the same controller.
+/// Legacy DC modes and models with unconditional support are unchanged.
+pub fn saver_warning(pid: u16, live: Option<Setting>) -> Option<&'static str> {
+    (saver::required(pid) && !live.is_some_and(|v| v.pid == pid && v.saver_verified))
+        .then_some(saver::BLOCKED)
 }
 impl Setting {
+    /// A stale Custom read cannot be interpreted on another system.
+    pub fn belongs_to(self, pid: u16) -> bool {
+        self.pid == pid
+    }
     pub fn adequate(self) -> bool {
         !needs_rating(self.pid, self.battery) || self.adapter.is_some_and(enough_power)
     }
@@ -150,6 +228,57 @@ impl Setting {
     }
     pub fn fixed(self) -> bool {
         self.fans[0].target != 0
+    }
+
+    fn peers(&self, index: usize) -> impl Iterator<Item = usize> + Clone {
+        (0..self.fans.len()).filter(move |&i| i != index && self.fans[i].id != 0)
+    }
+
+    // The next SET can switch the entire group. A selector may still be
+    // pending, but it must never revert after we have seen it switch.
+    fn check_mode_group(&self, link: &mut Link, index: usize, after: (u8, bool)) -> Result<bool> {
+        let before = (self.code, self.fixed());
+        let switched = |link: &mut Link, i: usize| -> Result<bool> {
+            let fan = self.fans[i];
+            let mut current = read_mode(link, fan.id)?;
+            if i == index && index > 0 && current == before {
+                // One old reply is common immediately after a mirrored SET.
+                current = read_mode(link, fan.id)?;
+            }
+            if current == after && index > 0 {
+                return Ok(true);
+            }
+            ensure!(current == before, "Fan mode changed externally");
+            if before.1 {
+                ensure!(
+                    read_byte(link, 0x81, fan.id)? == fan.target,
+                    "Fan speed changed externally"
+                );
+            }
+            Ok(false)
+        };
+        let mut changed = [false; 4];
+        for i in self.peers(index).chain([index]) {
+            changed[i] = switched(link, i)?;
+        }
+        // A mirror needs a submitted source. Confirm earlier selectors on
+        // both sides of this read before latching a new mode.
+        let mut active = false;
+        for (i, &was_set) in changed[..index].iter().enumerate() {
+            let now = switched(link, i)?;
+            ensure!(now || !was_set, "Fan mode changed externally");
+            active |= now;
+        }
+        ensure!(
+            active || !changed[index..].contains(&true),
+            "Fan mode changed externally"
+        );
+        // Only a known pair can opt into individual mode recovery.
+        Ok(index == 1 && self.fans[2].id == 0 && changed[0] && !changed[1])
+    }
+
+    fn targets_fit(self, limits: Option<Limits>) -> bool {
+        limits.is_some_and(|l| self.fans.iter().all(|f| f.id == 0 || l.allows(f.target)))
     }
     pub fn target(self) -> Option<u8> {
         let value = self.fans[0].target;
@@ -172,6 +301,15 @@ impl Setting {
     }
     pub fn name(self) -> &'static str {
         mode_name(self.pid, self.code)
+    }
+    pub fn battery_boost_status(self) -> Option<&'static str> {
+        observes_battery_boost(self.pid, self.battery, self.code).then_some(
+            match self.battery_boost {
+                Some(true) => "Enabled",
+                Some(false) => "Disabled",
+                None => "Unavailable",
+            },
+        )
     }
     pub fn stop_max_fan(self) -> Option<Self> {
         (supports_max_fan(self.pid)
@@ -225,12 +363,12 @@ impl Setting {
         } else {
             "Auto".into()
         };
-        let levels = self.levels.map_or_else(String::new, |[a, b]| {
-            format!(" · CPU {} / GPU {}", level_name(a), level_name(b))
-        });
         let missing = mode(self.pid, self.code, self.battery)
             .ok()
             .filter(|_| !self.battery);
+        let levels = self.levels.map_or_else(String::new, |pair| {
+            format!(" · {}", describe_levels(missing, pair))
+        });
         let bounds = if missing.is_some_and(|m| m.fixed) {
             self.limits.map_or_else(
                 || " · Fan limits unavailable".into(),
@@ -264,6 +402,10 @@ impl Setting {
     }
     pub fn validate_change(self, next: Self) -> Result<()> {
         ensure!(self != next, "No change");
+        ensure!(
+            self.battery_boost == next.battery_boost,
+            "Invalid or read-only setting"
+        );
         if self.max_fan != next.max_fan {
             ensure!(
                 self.stop_max_fan() == Some(next),
@@ -271,12 +413,15 @@ impl Setting {
             );
             return Ok(());
         }
-        if (self.code != next.code || self.fans != next.fans)
-            && let Some(reason) = self.fan_warning()
-        {
+        if let Some(reason) = self.fan_warning() {
             bail!("{reason}");
         }
         let m = mode(self.pid, next.code, self.battery)?;
+        if next.code == 3
+            && let Some(reason) = saver_warning(self.pid, Some(self))
+        {
+            bail!("{reason}");
+        }
         ensure!(
             !m.pad && (self.code != hyperboost::MODE || (m.code == 0 && !next.fixed())),
             "HyperBoost requires a compatible cooling pad and its active power policy."
@@ -306,8 +451,8 @@ impl Setting {
             let pair = next.levels.context("Choose CPU and GPU settings")?;
             ensure!(
                 !self.battery
-                    && m.levels
-                    && current.into_iter().chain(pair).all(|x| x <= 2)
+                    && m.standard_levels(current)
+                    && m.allows_levels(pair)
                     && (current[0] == pair[0] || current[1] == pair[1]),
                 "Change one standard CPU or GPU preset at a time"
             );
@@ -320,14 +465,13 @@ impl Setting {
         Ok(())
     }
 }
-pub fn level_name(v: u8) -> &'static str {
-    match v {
-        0 => "Low",
-        1 => "Medium",
-        2 => "High",
-        3 => "Boost",
-        _ => "Other",
-    }
+fn describe_levels(mode: Option<&Mode>, [cpu, gpu]: [u8; 2]) -> String {
+    let label = |i, v: u8| {
+        mode.and_then(|m| m.level_names(i).get(usize::from(v)))
+            .copied()
+            .unwrap_or("Other")
+    };
+    format!("CPU {} / GPU {}", label(0, cpu), label(1, gpu))
 }
 pub fn fan_name(id: u8) -> &'static str {
     match id {
@@ -406,6 +550,15 @@ fn limits(link: &mut Link) -> Result<Option<Limits>> {
     };
     Ok(a.valid().then_some(a))
 }
+// A shortcut observer needs only the active preset. Avoid probing
+// sensors, changing power, or opening a cooling session for a key event.
+pub(super) fn observed_preset(link: &mut Link) -> Result<&'static str> {
+    let battery = source()?;
+    let id = read_ids(link)?[0];
+    let (code, _) = read_mode(link, id)?;
+    Ok(mode(link.pid, code, battery)?.name)
+}
+
 fn source() -> Result<bool> {
     match Supply::sample().source {
         Some(Source::Battery) => Ok(true),
@@ -428,6 +581,14 @@ fn enough_power([a, b]: [u8; 2]) -> bool {
     watts(a).zip(watts(b)).is_some_and(|(a, b)| a >= b)
 }
 fn adapter_rating(link: &mut Link, battery: bool) -> Result<Option<[u8; 2]>> {
+    rating_after_wait(link, battery, |_| Ok(()))
+}
+
+fn rating_after_wait(
+    link: &mut Link,
+    battery: bool,
+    mut recheck: impl FnMut(&mut Link) -> Result<()>,
+) -> Result<Option<[u8; 2]>> {
     if !needs_rating(link.pid, battery) {
         return Ok(None);
     }
@@ -439,6 +600,8 @@ fn adapter_rating(link: &mut Link, battery: bool) -> Result<Option<[u8; 2]>> {
             break;
         }
         settle(delay);
+        // A wait for the charger invalidates any earlier selector check.
+        recheck(link)?;
         v = link.request(TX, 7, 0x8c, 2, &[])?;
     }
     let &[a, b] = v.as_slice() else {
@@ -460,6 +623,14 @@ pub fn rpms(rpm: [u16; 4]) -> String {
         .map(|(i, v)| format!("{}  {v} RPM", fan_name(i as u8 + 1)))
         .collect::<Vec<_>>()
         .join("   ·   ")
+}
+
+// 028C has a separate supportCpuBoostEnabled on-battery switch.
+// Similar middleware defaults on 029D and 02B6 are insufficient. Their
+// final panels omit this setting. Never use the unmasked whole-byte
+// CPU boost SET on a shared power register.
+fn observes_battery_boost(pid: u16, battery: bool, code: u8) -> bool {
+    pid == 0x028c && battery && code == 6
 }
 
 pub fn read(link: &mut Link) -> Result<Setting> {
@@ -532,6 +703,12 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
     } else {
         None
     };
+    let battery_boost = if observes_battery_boost(link.pid, battery, code) {
+        super::get_byte(link, 15).ok().map(|flags| flags & 1 != 0)
+    } else {
+        None
+    };
+    let saver_verified = saver::verified(link.pid);
     ensure!(power()? == battery, "Power changed. Refresh and try again.");
     Ok(Setting {
         pid: link.pid,
@@ -542,6 +719,10 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
         limits,
         levels,
         max_fan,
+        battery_boost,
+        saver_verified,
+        hyperboost_mismatch: hyperboost::supported(link.pid)
+            && hyperboost::check_host_model(link.pid).is_err(),
     })
 }
 
@@ -550,9 +731,8 @@ fn settle(ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }
-fn send_mode(link: &mut Link, id: u8, code: u8, manual: bool) -> Result<()> {
-    link.request(TX, THERMAL, 2, 4, &[PROFILE, id, code, u8::from(manual)])?;
-    Ok(())
+fn send_mode(link: &mut Link, id: u8, mode: (u8, bool), sent: &mut bool) -> Result<()> {
+    FAN_MODE.write_tracked_on(link, TX, &[PROFILE, id, mode.0, u8::from(mode.1)], sent)
 }
 fn confirm_mode(link: &mut Link, id: u8, before: (u8, bool), after: (u8, bool)) -> Result<()> {
     let mut state = read_mode(link, id)?;
@@ -574,8 +754,8 @@ fn confirm_mode(link: &mut Link, id: u8, before: (u8, bool), after: (u8, bool)) 
     );
     Ok(())
 }
-fn set_mode(link: &mut Link, id: u8, code: u8, manual: bool) -> Result<()> {
-    let r = send_mode(link, id, code, manual);
+fn set_mode(link: &mut Link, id: u8, code: u8, manual: bool, sent: &mut bool) -> Result<()> {
+    let r = send_mode(link, id, (code, manual), sent);
     settle(200);
     r?;
     ensure!(
@@ -603,27 +783,32 @@ fn set_byte(link: &mut Link, op: u8, id: u8, value: u8) -> Result<()> {
     confirm_byte(link, op, id, value)
 }
 fn ensure_power(link: &mut Link, power: Power, target: Setting) -> Result<()> {
+    before_fan_write(link, power, target, |_| Ok(()))
+}
+
+fn before_fan_write(
+    link: &mut Link,
+    power: Power,
+    target: Setting,
+    mut check: impl FnMut(&mut Link) -> Result<()>,
+) -> Result<()> {
+    check(link)?;
     ensure!(power()? == target.battery, "Power source changed");
+    // Recheck before both selectors, including any attempted rollback.
+    // A readable but unsupported Battery Saver can always be left.
+    if target.code == 3 && saver::required(link.pid) {
+        ensure!(
+            target.saver_verified && saver::verified(link.pid),
+            saver::BLOCKED
+        );
+    }
     ensure!(
         target.code == 0 && !target.fixed()
-            || adapter_rating(link, target.battery)?.is_none_or(enough_power),
+            || rating_after_wait(link, target.battery, check)?.is_none_or(enough_power),
         "Check the power adapter"
     );
     ensure!(power()? == target.battery, "Power source changed");
     Ok(())
-}
-
-// Synapse's taskRunnerSetActivePerformanceMode dispatches 0D/02 for
-// every reported fan. A controller can mirror the first selector, or
-// wait for the second. Confirm the whole set before sending any 0D/01.
-fn apply_modes(
-    link: &mut Link,
-    power: Power,
-    from: Setting,
-    to: Setting,
-    touched: &mut [bool; 4],
-) -> Result<()> {
-    apply_modes_checked(link, power, from, to, touched, |_| Ok(()))
 }
 
 fn apply_modes_checked(
@@ -631,7 +816,7 @@ fn apply_modes_checked(
     power: Power,
     from: Setting,
     to: Setting,
-    touched: &mut [bool; 4],
+    writes: &mut FanWrites,
     mut check_accessory: impl FnMut(&mut Link) -> Result<()>,
 ) -> Result<()> {
     let before = (from.code, from.fixed());
@@ -641,21 +826,11 @@ fn apply_modes_checked(
     }
     let submitted = (|| -> Result<()> {
         for (i, fan) in from.fans.into_iter().enumerate().filter(|(_, f)| f.id != 0) {
-            let current = read_mode(link, fan.id)?;
-            ensure!(
-                current == before || (i != 0 && current == after),
-                "Fan mode changed externally"
-            );
-            if current == before && from.fixed() {
-                ensure!(
-                    read_byte(link, 0x81, fan.id)? == fan.target,
-                    "Fan speed changed externally"
-                );
-            }
-            check_accessory(link)?;
-            ensure_power(link, power, to)?;
-            touched[i] = true;
-            send_mode(link, fan.id, after.0, after.1)?;
+            before_fan_write(link, power, to, |link| {
+                writes.separate = from.check_mode_group(link, i, after)?;
+                check_accessory(link)
+            })?;
+            send_mode(link, fan.id, after, &mut writes.mode[i])?;
         }
         Ok(())
     })();
@@ -668,12 +843,72 @@ fn apply_modes_checked(
     Ok(())
 }
 
+#[derive(Default)]
+struct FanWrites {
+    mode: [bool; 4],
+    separate: bool,
+    initial: [Option<u8>; 4],
+    target: [bool; 4],
+    confirmed: [bool; 4],
+}
+
+impl FanWrites {
+    // Selectors may be independent, mirrored, or latched only by the
+    // last SET. An unsubmitted selector never grants rollback ownership.
+    fn check_speed_group(
+        &mut self,
+        link: &mut Link,
+        from: Setting,
+        to: Setting,
+        index: usize,
+    ) -> Result<()> {
+        let before = |i: usize| self.initial[i].unwrap_or(from.fans[i].target);
+        let mut mirrored = [false; 4];
+        let changed = "Fan speed changed externally";
+        // After a SET, a controller can return one old speed on either
+        // selector. Check the whole group again before latching it.
+        let group = to.peers(index).chain([index]);
+        let confirm = (index > 0).then_some(group.clone());
+        for i in group.chain(confirm.into_iter().flatten()) {
+            let fan = to.fans[i];
+            ensure!(
+                read_mode(link, fan.id)? == (to.code, true),
+                "Fan mode changed before setting speed"
+            );
+            let speed = read_byte(link, 0x81, fan.id)?;
+            if self.target[i] && speed == fan.target {
+                self.confirmed[i] = true;
+            } else if index > 0 && !self.target[i] && speed != before(i) {
+                ensure!(speed == fan.target, changed);
+                mirrored[i] = true;
+            } else {
+                ensure!(
+                    !mirrored[i] && !self.confirmed[i] && speed == before(i),
+                    changed
+                );
+            }
+        }
+        for (i, echoed) in mirrored.into_iter().enumerate() {
+            if !echoed {
+                continue;
+            }
+            ensure!(
+                (0..index).any(|p| self.confirmed[p]
+                    && before(p) == before(i)
+                    && to.fans[p].target == to.fans[i].target),
+                changed
+            );
+        }
+        Ok(())
+    }
+}
+
 fn apply_targets(
     link: &mut Link,
     power: Power,
     from: Setting,
     to: Setting,
-    touched: &mut [bool; 4],
+    writes: &mut FanWrites,
 ) -> Result<()> {
     if !to.fixed() {
         return Ok(());
@@ -683,10 +918,16 @@ fn apply_targets(
         "The cooling controller changed"
     );
     ensure!(
-        from.limits
-            .is_some_and(|l| to.fans.iter().all(|f| f.id == 0 || l.allows(f.target))),
+        to.targets_fit(from.limits),
         "Fan speed outside the verified range"
     );
+    if !from.fixed() {
+        // Auto has no fixed target. Snapshot every manual selector before
+        // the first speed write, including those we may never submit.
+        for (i, fan) in to.fans.into_iter().enumerate().filter(|(_, f)| f.id != 0) {
+            writes.initial[i] = Some(read_byte(link, 0x81, fan.id)?);
+        }
+    }
     // Synapse's fixed-speed and curve paths both send a complete set,
     // even if only one side of a curve changed since the last sample.
     for (i, fan) in to.fans.into_iter().enumerate() {
@@ -694,210 +935,52 @@ fn apply_targets(
         if id == 0 {
             continue;
         }
-        ensure!(
-            limits(link)? == from.limits,
-            "Fan limits changed. Refresh to see the current range."
-        );
-        ensure!(
-            read_mode(link, id)? == (to.code, true),
-            "Fan mode changed before setting speed"
-        );
-        if from.fixed() {
-            let current = read_byte(link, 0x81, id)?;
+        before_fan_write(link, power, to, |link| {
             ensure!(
-                current == from.fans[i].target
-                    || (touched.contains(&true) && current == fan.target),
-                "Fan speed changed externally"
+                limits(link)? == from.limits,
+                "Fan limits changed. Refresh to see the current range."
             );
-        }
-        // The charger can renegotiate while the EC reports the current
-        // range and mode. Check its rating immediately before each SET.
-        ensure_power(link, power, to)?;
-        touched[i] = true;
-        link.request(TX, THERMAL, 1, 3, &[PROFILE, id, fan.target])?;
+            writes.check_speed_group(link, from, to, i)
+        })?;
+        FAN_TARGET.write_tracked_on(link, TX, &[PROFILE, id, fan.target], &mut writes.target[i])?;
     }
-    for fan in to.fans.into_iter().filter(|f| f.id != 0) {
+    for (i, fan) in to.fans.into_iter().enumerate().filter(|(_, f)| f.id != 0) {
         confirm_byte(link, 1, fan.id, fan.target)?;
+        writes.confirmed[i] = true;
     }
     Ok(())
 }
 
-// Stop a live curve or unwind a failed switch from Auto. Check ownership
-// separately for each selector. A failed check for one must not strand the
-// other fan in manual mode. As for normal writes, verify after the group.
-fn return_auto(
-    link: &mut Link,
-    current: Setting,
-    mut code_for: impl FnMut(&mut Link, usize, Fan) -> Result<Option<u8>>,
-) -> Vec<&'static str> {
-    let mut failed = Vec::new();
-    let mut submitted = Vec::new();
-    for (i, fan) in current
-        .fans
-        .into_iter()
-        .enumerate()
-        .filter(|(_, f)| f.id != 0)
-    {
-        match code_for(link, i, fan) {
-            Ok(None) => (),
-            Ok(Some(code)) if send_mode(link, fan.id, code, false).is_ok() => {
-                submitted.push((fan.id, code));
-            }
-            _ => failed.push(fan_name(fan.id)),
-        }
+const CHANGED: &str = "Fan settings changed. Refresh before applying this edit.";
+
+// Adapter negotiation and firmware checks can outlast an external mode
+// switch. Check the live selectors after those waits. Read the opposing
+// level last so a switch to High cannot rely on a stale lower value.
+fn confirm_levels(link: &mut Link, old: Setting, pair: [u8; 2], edited: usize) -> Result<()> {
+    let ids = read_ids(link)?;
+    ensure!(ids == old.fans.map(|f| f.id), CHANGED);
+    for id in ids.into_iter().filter(|id| *id != 0) {
+        ensure!(read_mode(link, id)? == (old.code, old.fixed()), CHANGED);
     }
-    if !submitted.is_empty() {
-        settle(200);
+    if supports_max_fan(old.pid) {
+        ensure!(super::get_byte(link, 15)? & MAX_FAN == 0, CHANGED);
     }
-    for (id, code) in submitted {
-        if confirm_mode(link, id, (current.code, current.fixed()), (code, false)).is_err() {
-            failed.push(fan_name(id));
-        }
+    for i in [edited, 1 - edited] {
+        ensure!(read_byte(link, 0x87, i as u8 + 1)? == pair[i], CHANGED);
     }
-    failed
+    Ok(())
 }
 
-// A failed exchange might have taken effect. Restore only an attributable
-// intermediate state on the same controller, source and physical fan.
-fn restore_fixed(
+fn change_with(
     link: &mut Link,
     power: Power,
-    from: Setting,
-    to: Setting,
-    index: usize,
-) -> Result<()> {
-    let fan = from.fans[index];
-    let id = fan.id;
-    ensure_power(link, power, from)?;
-    ensure!(
-        read_ids(link)? == from.fans.map(|x| x.id),
-        "Fan list changed"
-    );
-    let now = read_mode(link, id)?;
-    if now == (from.code, true) && read_byte(link, 0x81, id)? == fan.target {
-        return Ok(());
-    }
-    ensure!(now == (to.code, to.fixed()), "Another mode was selected");
-    if to.fixed() {
-        ensure!(
-            read_byte(link, 0x81, id)? == to.fans[index].target,
-            "Fan speed changed"
-        );
-    }
-    // Switching modes invalidates the previous RPM range. Return to
-    // automatic control before considering any previous fixed speed.
-    if now.0 != from.code {
-        set_mode(link, id, from.code, false)?;
-    }
-    ensure!(
-        limits(link)?.is_some_and(|v| v.allows(fan.target)),
-        "Previous speed is outside the new range"
-    );
-    if !now.1 || now.0 != from.code {
-        set_mode(link, id, from.code, true)?;
-    }
-    if let Err(e) = set_byte(link, 1, id, fan.target) {
-        if read_mode(link, id)? == (from.code, true) {
-            set_mode(link, id, from.code, false)?;
-        }
-        return Err(e);
-    }
-    Ok(())
-}
-
-// A controller that latches only a complete pair also needs a complete
-// pair on rollback. Return to the original mode in Auto first, then
-// require its actual limits and adapter before restoring fixed targets.
-fn restore_group(link: &mut Link, power: Power, mut now: Setting, old: Setting) -> Result<()> {
-    ensure!(
-        now.adapter == old.adapter
-            && now.battery == old.battery
-            && now.max_fan == old.max_fan
-            && now.adequate()
-            && !now.battery,
-        "Power or fan override changed"
-    );
-    if now.code != old.code {
-        let mut auto = old;
-        auto.set_rpm(0);
-        apply_fans(link, power, now, auto, &mut [false; 4])?;
-        now = read_with(link, power)?;
-        ensure!(now == auto, "Original automatic fan settings changed");
-    }
-    ensure!(
-        now == Setting {
-            fans: now.fans,
-            ..old
-        } && now.limits.is_some_and(|limits| old
-            .fans
-            .iter()
-            .all(|f| f.id == 0 || limits.allows(f.target))),
-        "Cannot verify the previous speed range"
-    );
-    apply_fans(link, power, now, old, &mut [false; 4])
-}
-
-fn restore(link: &mut Link, power: Power, old: Setting, new: Setting, touched: [bool; 4]) -> usize {
-    if old.fixed() {
-        if old
-            .fans
-            .iter()
-            .zip(touched)
-            .all(|(f, sent)| f.id == 0 || sent)
-        {
-            // A lost final ACK may be followed by one delayed selector.
-            // Retry only the observation, never the original write.
-            let observed = read_with(link, power).or_else(|_| {
-                settle(200);
-                read_with(link, power)
-            });
-            if let Ok(now) = observed
-                && now.code == new.code
-                && now.fans == new.fans
-            {
-                if restore_group(link, power, now, old).is_ok()
-                    || read_with(link, power).is_ok_and(|s| s == old)
-                {
-                    return 0;
-                }
-                return touched.into_iter().filter(|sent| *sent).count();
-            }
-        }
-        return touched
-            .into_iter()
-            .enumerate()
-            .rev()
-            .filter(|&(i, changed)| changed && restore_fixed(link, power, old, new, i).is_err())
-            .count();
-    }
-    return_auto(link, new, |link, i, fan| {
-        if !touched[i] {
-            return Ok(None);
-        }
-        ensure_power(link, power, old)?;
-        ensure!(
-            read_ids(link)? == old.fans.map(|f| f.id),
-            "Fan list changed"
-        );
-        let mut now = read_mode(link, fan.id)?;
-        if now == (old.code, false) {
-            // A lost acknowledgement can coincide with a deferred commit.
-            settle(200);
-            now = read_mode(link, fan.id)?;
-            if now == (old.code, false) {
-                return Ok(None);
-            }
-        }
-        ensure!(now == (new.code, new.fixed()), "Another mode was selected");
-        Ok(Some(old.code))
-    })
-    .len()
-}
-fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Result<()> {
+    old: Setting,
+    new: Setting,
+) -> Result<(Setting, bool)> {
     old.validate_change(new)?;
     ensure!(
         old.pid == link.pid && read_with(link, power)? == old,
-        "Fan settings changed. Refresh before applying this edit."
+        CHANGED
     );
     if old.max_fan != new.max_fan {
         // Read the whole shared byte on both sides of the final AC check.
@@ -916,37 +999,46 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
                 && read_with(link, power).context(unconfirmed)? == new,
             "{unconfirmed}"
         );
-        return Ok(());
+        return Ok((new, false));
     }
     if old.code == new.code && old.levels != new.levels {
         let a = old.levels.context("Read CPU and GPU levels")?;
         let b = new.levels.context("Select CPU or GPU level")?;
         let idx = usize::from(a[0] == b[0]);
         ensure_power(link, power, new)?;
+        confirm_levels(link, old, a, idx)?;
+        ensure!(!power()?, "Power source changed");
         set_byte(link, 7, idx as u8 + 1, b[idx])
             .context("Performance preset could not be confirmed. Refresh before trying again.")?;
         ensure!(
             read_with(link, power)? == new,
             "The system adjusted the performance preset. Refresh to see the current levels."
         );
-        return Ok(());
+        return Ok((new, false));
     }
-    let mut touched = [false; 4];
-    if let Err(e) = apply_fans(link, power, old, new, &mut touched) {
+    let mut writes = FanWrites::default();
+    let result = apply_fans(link, power, old, new, &mut writes);
+    if let Err(e) = result {
         // The dedicated policy is the only owner allowed to enter
         // HyperBoost. Recovery from an interrupted session is one-way.
         if old.code == hyperboost::MODE {
             return Err(e.context("Check the fan settings and refresh the controller"));
         }
-        let failures = restore(link, power, old, new, touched);
-        if failures > 0 {
-            bail!(
-                "{e}. Could not confirm restoration on {failures} fan(s). Check power and refresh the controller immediately."
-            )
+        let failed = recovery::restore(link, power, old, new, writes);
+        if !failed.is_empty() {
+            let mut message = format!(
+                "Could not confirm restoration on {} fan(s). Check power and refresh the controller immediately",
+                failed.len()
+            );
+            if !old.fixed() && new.fixed() {
+                message.push('\n');
+                message.push_str(&recovery::auto_warning(&failed));
+            }
+            return Err(e.context(message));
         }
         return Err(e.context("Check the fan settings and refresh the controller"));
     }
-    Ok(())
+    result.map(|setting| (setting, writes.separate))
 }
 
 // A reviewed setting and an active curve both arrive here with a fresh
@@ -956,10 +1048,10 @@ fn apply_fans(
     power: Power,
     old: Setting,
     new: Setting,
-    touched: &mut [bool; 4],
-) -> Result<()> {
-    apply_modes(link, power, old, new, touched)?;
-    apply_targets(link, power, old, new, touched)?;
+    writes: &mut FanWrites,
+) -> Result<Setting> {
+    apply_modes_checked(link, power, old, new, writes, |_| Ok(()))?;
+    apply_targets(link, power, old, new, writes)?;
     let now = read_with(link, power)?;
     // A mode change updates its limits and presets, so the full setting
     // cannot be compared here. Still require a suitable adapter after
@@ -975,10 +1067,10 @@ fn apply_fans(
             && (!new.fixed() || now == new),
         "Controller did not retain the requested fan settings"
     );
-    Ok(())
+    Ok(now)
 }
 pub fn change(link: &mut Link, old: Setting, new: Setting) -> Result<()> {
-    change_with(link, source, old, new)
+    change_with(link, source, old, new).map(|_| ())
 }
 
 #[cfg(test)]

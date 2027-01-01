@@ -470,6 +470,13 @@ impl App {
                         )
                     });
                 ui.colored_label(GREEN, text);
+                if let Some(link) = plan
+                    .links
+                    .iter()
+                    .find(|l| l.enabled && l.chord.binding() == *b)
+                {
+                    self.shortcut_output_preview(ui, link);
+                }
             }
             if let Some(click) = wheel.click
                 && !plan.rows.iter().any(|(row, _)| row.id == click.id)
@@ -528,25 +535,9 @@ impl App {
             caption(ui, format!("{e:#}"));
         }
         let ready = result.is_ok() && self.pending.is_none();
-        let mut cancel = false;
-        let mut save = false;
-        footer.horizontal(|ui| {
-            cancel = ui
-                .add_sized([84., 26.], Button::new(tr("CANCEL")))
-                .clicked();
-            save = ui
-                .add_enabled(
-                    ready,
-                    Button::new(RichText::new(tr("SAVE LOCALLY")).color(if ready {
-                        BLACK
-                    } else {
-                        SOFT
-                    }))
-                    .min_size(vec2(121., 26.))
-                    .fill(if ready { GREEN } else { TILE }),
-                )
-                .clicked();
-        });
+        let (cancel, save_button) =
+            assignment::save_actions(footer, assignment::SaveKind::Local, ready);
+        let save = save_button.clicked();
         self.desk.changes.note(
             &self.product.draft.binding,
             self.product.draft.name.as_deref(),
@@ -593,7 +584,7 @@ mod tests {
             assert_eq!(route.windows_filter(p.pid), action != MicAction::Toggle);
             if action == MicAction::Toggle {
                 assert_eq!(input.id, "DKM_KBMK_04");
-                assert_eq!(route, inputs::Route::Special);
+                assert!(matches!(route, inputs::Route::Special(_)));
             }
         }
         let click = app.wheel_preview(p, wheel, Mode::Switch)?;

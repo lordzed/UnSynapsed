@@ -42,6 +42,15 @@ struct Selected {
     editor: Option<edit::Editor>,
     discard: bool,
 }
+
+pub(in crate::ui) fn native_limit(clip: &Animation) -> String {
+    trf!(
+        "This animation has {0} frames. The native game client supports up to {1}. You can still play and export it in UnSynapsed.",
+        clip.frame_count(),
+        crate::chroma::animation::NATIVE_MAX_FRAMES
+    )
+}
+
 impl Selected {
     fn new(name: String, clip: Arc<Animation>, saved: bool) -> Self {
         Self {
@@ -121,7 +130,9 @@ impl Selected {
                 let mut f = self.frame + 1;
                 ui.spacing_mut().slider_width = ui.available_width().clamp(60., 220.);
                 if ui
-                    .add(Slider::new(&mut f, 1..=clip.frame_count()).show_value(false))
+                    .add(numeric_slider(&mut f, 1..=clip.frame_count(), |field| {
+                        field.show_value(false)
+                    }))
                     .changed()
                 {
                     self.playing = None;
@@ -156,6 +167,7 @@ impl Selected {
 #[derive(Default)]
 pub(super) struct Manager {
     shelf: Option<Shelf>,
+    commands: commands::Builder,
     started: bool,
     pending: Option<Receiver<anyhow::Result<Change>>>,
     browser: Browser,
@@ -193,7 +205,10 @@ fn event_stem(path: &Path) -> String {
 
 impl Manager {
     pub(super) fn dirty(&self) -> bool {
-        self.selected.as_ref().is_some_and(Selected::changed)
+        self.mapping_dirty() || self.selected.as_ref().is_some_and(Selected::changed)
+    }
+    pub(super) fn mapping_dirty(&self) -> bool {
+        self.commands.dirty()
     }
     fn close_transfer(&mut self) {
         if let Some(clip) = self.incoming.take().and_then(Dialog::close)
@@ -287,6 +302,7 @@ impl Manager {
             Ok(Change::Loaded(shelf) | Change::Saved(shelf)) => {
                 feed.load_library(shelf.library());
                 self.shelf = Some(shelf);
+                self.commands = commands::Builder::default();
                 self.selected = None;
                 self.incoming = None;
             }
@@ -335,6 +351,15 @@ impl Manager {
                 return;
             }
             if self.selected.is_none() && self.browser.kind().is_none() {
+                if let Some(shelf) = self.shelf.clone() {
+                    if let Some(mappings) = self.commands.show(ui, &shelf.library(), feed) {
+                        self.run(move || shelf.set_mappings(mappings).map(Change::Saved));
+                        return;
+                    }
+                    if self.commands.active() {
+                        return;
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     if command(ui, tr("Reload library")).clicked() {
                         self.load();
@@ -448,6 +473,9 @@ impl Manager {
                 }
                 Ok(false) => {}
                 Err(e) => self.feedback = Some(e.to_string()),
+            }
+            if !sel.clip.fits_native_player() {
+                ui.colored_label(Color32::from_rgb(243, 185, 101), native_limit(&sel.clip));
             }
             let mut close = false;
             let mut add = false;

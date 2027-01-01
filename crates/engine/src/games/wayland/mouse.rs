@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{collections::HashMap, path::Path};
-use zbus::{Connection, fdo::DBusProxy, zvariant::OwnedValue};
+use zbus::{Connection, OwnedVariant, fdo::DBusProxy};
 
 pub fn mouse_status(unit: Option<Unit>) -> MouseStatus {
     let session = &*crate::foreground::LINUX_SESSION;
@@ -115,7 +115,7 @@ fn sway(bytes: &[u8], pid: u16) -> Result<MouseStatus> {
     })
 }
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 fn pointer(fields: &Properties, name: &str, pid: u16) -> Option<MouseStatus> {
     let flag = |k: &str| bool::try_from(fields.get(k)?).ok();
     if <&str>::try_from(fields.get("sysName")?).ok()? != name
@@ -156,7 +156,7 @@ async fn plasma(display: &Path, unit: Unit) -> Result<MouseStatus> {
     let bus = Connection::session().await?;
     let dbus = DBusProxy::new(&bus).await?;
     let shell = shell::Desktop::Plasma;
-    let owner = shell.owner(&dbus, peer).await?;
+    let (owner, _) = shell.owner(&dbus, peer).await?;
     let mut found = None;
     for name in events.keys() {
         let path = format!("/org/kde/KWin/InputDevice/{name}");
@@ -172,9 +172,7 @@ async fn plasma(display: &Path, unit: Unit) -> Result<MouseStatus> {
         let reply = match result {
             Ok(v) => v,
             // A keyboard or vendor interface can be ignored by libinput.
-            Err(zbus::Error::MethodError(n, _, _))
-                if n.as_str() == "org.freedesktop.DBus.Error.UnknownObject" =>
-            {
+            Err(zbus::Error::FDO(err)) if matches!(*err, zbus::fdo::Error::UnknownObject(_)) => {
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -185,7 +183,8 @@ async fn plasma(display: &Path, unit: Unit) -> Result<MouseStatus> {
             found = Some(value);
         }
     }
-    ensure!(shell.owner(&dbus, peer).await? == owner && events == units::sysfs::events(unit)?);
+    let (current, _) = shell.owner(&dbus, peer).await?;
+    ensure!(current == owner && events == units::sysfs::events(unit)?);
     Ok(found.unwrap_or_default())
 }
 
@@ -223,7 +222,7 @@ mod tests {
     #[test]
     fn plasma_checks_input_node_and_omits_unsupported_properties() {
         let mut p = Properties::from([
-            ("sysName".into(), zbus::zvariant::Str::from("event8").into()),
+            ("sysName".into(), zbus::Str::from("event8").into()),
             ("vendor".into(), 0x1532u32.into()),
             ("product".into(), 0x99u32.into()),
             ("pointer".into(), true.into()),

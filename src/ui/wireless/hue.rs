@@ -2,6 +2,7 @@
 use super::*;
 mod areas;
 use crate::{
+    product::{Profiles, hue as imported},
     studio::Timeline,
     wifi::hue::{Area, Bridge, Light, Session, discover},
 };
@@ -255,6 +256,8 @@ impl HueDialog {
         b: Bridge,
         saved: &BTreeMap<String, Timeline>,
         feed: Option<&Feed>,
+        scenes: &mut wifi::scenes::Scenes,
+        profiles: Option<&Profiles>,
     ) {
         ui.label(trf!("Bridge {0}  ·  {1}", b.id(), b.ip()));
         if self.save_failed {
@@ -317,10 +320,14 @@ impl HueDialog {
         }
         if self.streaming_tab {
             ui.separator();
-            if let Err(e) =
-                self.entertainment
-                    .show(ui, &b, saved, &mut self.presets, &mut self.presets_dirty)
-            {
+            if let Err(e) = self.entertainment.show(
+                ui,
+                &b,
+                saved,
+                (&mut self.presets, &mut self.presets_dirty),
+                scenes,
+                profiles,
+            ) {
                 self.message = e.to_string();
             } else if self.streaming() {
                 self.message.clear();
@@ -329,6 +336,9 @@ impl HueDialog {
                 link_switch(ui, link, feed);
             }
             return;
+        }
+        if !super::lighting::begin_edit(ui, ("hue", b.id())) {
+            self.preview = None;
         }
         if self.preview.is_none()
             && ui.input(|i| i.focused && !i.pointer.any_released())
@@ -357,6 +367,8 @@ impl HueDialog {
         ctx: &Context,
         saved: &BTreeMap<String, Timeline>,
         feed: Option<&Feed>,
+        scenes: &mut wifi::scenes::Scenes,
+        profiles: Option<&Profiles>,
     ) {
         if !self.open {
             return;
@@ -370,7 +382,7 @@ impl HueDialog {
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!self.busy(), |ui| {
                         if let Some(b) = self.bridge.clone() {
-                            self.controls(ui, b, saved, feed)
+                            self.controls(ui, b, saved, feed, scenes, profiles)
                         } else {
                             self.setup(ui)
                         }
@@ -411,11 +423,45 @@ impl Change {
     }
 }
 
+fn finish_lamp_edit(
+    ui: &Ui,
+    id: &str,
+    preview: &mut Option<(String, Change)>,
+    next: Change,
+) -> Option<Change> {
+    if super::lighting::ready(ui) {
+        *preview = None;
+        return Some(next);
+    }
+    *preview = super::lighting::interactive(ui).then(|| (id.to_owned(), next));
+    None
+}
+
+#[test]
+fn hue_ignores_a_power_edit_from_an_inactive_panel() {
+    for (focused, enabled) in [(true, true), (false, true), (true, false)] {
+        let ctx = Context::default();
+        let mut preview = None;
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                focused,
+                ..Default::default()
+            },
+            |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                let proposed = finish_lamp_edit(ui, "lamp", &mut preview, Change::Power(false));
+                assert_eq!(proposed.is_some(), focused && enabled);
+            },
+        );
+        assert!(preview.is_none(), "focused={focused}, enabled={enabled}");
+    }
+}
+
 fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Option<Change> {
     ui.separator();
-    if !ui.input(|i| i.focused) {
-        *preview = None;
-    }
     let draft = preview
         .as_ref()
         .filter(|(id, _)| *id == l.id)
@@ -470,12 +516,7 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
             });
         }
     }
-    let next = next?;
-    if !super::lighting::ready(ui) {
-        *preview = Some((l.id.clone(), next));
-        return None;
-    }
-    *preview = None;
+    let next = finish_lamp_edit(ui, &l.id, preview, next?)?;
     match next {
         Change::Brightness(n) if Some(n) == l.brightness => None,
         Change::Temperature(k) if !l.temperature_changed(k) => None,
@@ -485,13 +526,53 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
 }
 
 impl App {
+    fn hue_profile_import(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            heading(ui, tr("Local profiles"));
+            let profiles = self.library.products.get(&imported::MODEL);
+            if imported::levels(profiles).next().is_some() {
+                ui.label(tr("Global brightness"));
+                ScrollArea::vertical()
+                    .id_salt("hue_levels")
+                    .max_height(110.)
+                    .show(ui, |ui| {
+                        for (name, level) in imported::levels(profiles) {
+                            ui.label(level_label(name, level));
+                        }
+                    });
+                caption(
+                    ui,
+                    tr(
+                        "To copy a level, stop streaming and choose a profile in Entertainment areas.",
+                    ),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if command(ui, tr("Import Razer profiles")).clicked() {
+                    self.import_source(crate::ui::imports::Source::Product(imported::MODEL));
+                }
+                self.profile_file_buttons(ui, Some(imported::MODEL));
+            });
+        });
+    }
+
     pub(in crate::ui) fn hue_page(&mut self, ui: &mut Ui) {
+        self.hue_profile_import(ui);
         let mut hue = std::mem::take(&mut self.wifi.hue);
         card(ui, |ui| {
             heading(ui, tr("Hue Chroma Integration"));
             ui.add_enabled_ui(!hue.open && !hue.busy(), |ui| {
                 if let Some(b) = hue.bridge.clone() {
-                    hue.controls(ui, b, self.timelines(), self.room_feed());
+                    let mut scenes = std::mem::take(&mut self.wifi.room.scenes);
+                    hue.controls(
+                        ui,
+                        b,
+                        self.timelines(),
+                        self.room_feed(),
+                        &mut scenes,
+                        self.library.products.get(&imported::MODEL),
+                    );
+                    self.wifi.room.scenes = scenes;
                 } else {
                     ui.label(tr("Scan for a Hue Bridge to begin."));
                     hue.setup(ui);
@@ -505,5 +586,13 @@ impl App {
             }
         });
         self.wifi.hue = hue;
+    }
+}
+
+fn level_label(name: &str, level: imported::Brightness) -> String {
+    if level.enabled {
+        format!("{name} · {}%", level.value)
+    } else {
+        trf!("{0} · Off · 0% ({1}% saved)", name, level.value)
     }
 }

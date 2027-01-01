@@ -5,14 +5,28 @@
 //! A linked 2023 Blade 16 can also include its separately verified lid zone.
 use super::onboard_settings::{ColorRead, read_static_color};
 use super::{
-    Change, Control, Link, PRODUCTS, Session, Value, effect_control, onboard, presets, regions,
-    scenes, system::static_frame, units,
+    Change, Control, Link, PRODUCTS, Session, Value, WriteEvidence, effect_control, onboard,
+    presets, regions, scenes, system::static_frame, units,
 };
+use crate::link::{EditWrite, track_edit};
 use anyhow::{Context, Result, bail, ensure};
 
 pub mod matrix;
+#[cfg(test)]
+mod recovery;
 
-/// 00CD through Mouse Dock Pro: 0F/02 [00,00,04,01,28,00]
+/// A different value was observed before an edit. Recovery also needs
+/// independent proof that no earlier zone in the plan was written.
+#[derive(Debug)]
+pub struct StaleLighting;
+impl std::fmt::Display for StaleLighting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lighting changed since the last read")
+    }
+}
+impl std::error::Error for StaleLighting {}
+
+/// 00CD through Mouse Dock Pro: 0F/02 `[00,00,04,01,28,00]`
 /// acknowledged; all three 0F/82 reports independently echoed Wave.
 /// The per-region 0F/81 catalogue remains 012F. OpenRazer documents
 /// selector zero, transaction 1F and Wave on the direct USB/own-receiver
@@ -56,7 +70,6 @@ pub(super) fn global_wave_set(
     l: &mut Link,
     value: Value,
     expected: &[(Control, Value)],
-    attempted: &mut bool,
     guard: impl FnOnce(&mut Link) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -88,13 +101,18 @@ pub(super) fn global_wave_set(
         let (_, old) = values.next().context("Read all live effects first")?;
         ensure!(
             values.next().is_none() && control.read_at(l, 0)? == *old,
-            "Lighting changed since the last read"
+            StaleLighting
         );
     }
     let data = presets::data(0, 0, value)?;
     guard(l)?;
-    *attempted = true;
-    let ack = l.request(0x1f, 15, 2, data.len() as u8, &data);
+    let mut possible = false;
+    let ack = l.set_tracked(0x1f, (15, 2), &data, || possible = true);
+    // A matching GET can settle a lost acknowledgement, but it cannot
+    // turn another controller's Wave into a successful SET of our own.
+    if !possible {
+        return ack;
+    }
     for zone in [1, 4, 10] {
         let c = effect_control(l, 0x1f, zone)?;
         if c.read_at(l, 0)? != value {
@@ -108,6 +126,7 @@ pub(super) fn global_wave_set(
 enum WriteOnly {
     Static(static_frame::Frame),
     Standard(matrix::Command),
+    Picture(Box<matrix::still::Still>),
 }
 
 // Synapse marks these mice isNonChromaDevice. They still implement
@@ -169,6 +188,13 @@ pub fn single_backlight(pid: u16, controls: impl IntoIterator<Item = Control>) -
 }
 
 impl Control {
+    pub(super) fn lighting_channel(self) -> bool {
+        matches!(
+            self,
+            Self::Zone { .. } | Self::Effect { .. } | Self::Brightness { .. }
+        )
+    }
+
     pub fn keyboard_backlight(self, pid: u16) -> bool {
         matches!(
             self,
@@ -227,6 +253,34 @@ impl Zone {
             tx: self.tx,
             zone: self.id,
         }
+    }
+    /// Blades expose the lid independently in System Lighting. If that
+    /// zone's Chroma effect is unreadable, the normal individual keyboard
+    /// editor can still use its own mask. Never drop a zone from a linked plan.
+    pub fn separate_keyboard_effect(pid: u16, actual: &[(Control, Value)]) -> Option<Control> {
+        if !super::system::dual_power(pid) || !super::system::has_logo(pid) {
+            return None;
+        }
+        let zones = Self::read(pid, actual).ok()?;
+        if zones.len() != 2
+            || !zones.iter().all(|z| z.tx == 0x1f)
+            || !zones.iter().any(|z| z.id == 4 && z.effect.is_none())
+            || actual
+                .iter()
+                .filter(|(c, _)| matches!(c, Control::Effect { .. }))
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let (c @ Control::Effect { mask, .. }, value) = zones.iter().find(|z| z.id == 5)?.effect?
+        else {
+            return None;
+        };
+        (mask & !(1 << 8) != 0
+            && (presets::supported(mask, value)
+                || (value == Value::Effect(8, [0; 3]) && mask & (1 << 8) != 0)))
+            .then_some(c)
     }
     /// Use the same reading for the slider, the review and the write.
     /// A failed backlight read must not silently switch destinations.
@@ -342,7 +396,88 @@ pub struct Plan {
     global_wave: bool,
     shared_argb: Option<(super::strips::Ports, u16, Value)>,
 }
+/// Independent fixed LED channels already registered on this exact
+/// connection. Global and docked brightness have different scopes and must
+/// not be combined with per-zone values. Ambiguous profile keys are rejected.
+pub fn fixed_brightness_controls(pid: u16) -> Vec<Control> {
+    let Some(p) = PRODUCTS.get(&pid) else {
+        return Vec::new();
+    };
+    let controls: Vec<_> = p
+        .controls
+        .iter()
+        .copied()
+        .filter(|c| matches!(c, Control::Brightness { .. }))
+        .collect();
+    if controls.len() < 2
+        || controls.iter().any(|c| {
+            matches!(c, Control::Brightness { zone: 0 | 15, .. })
+                || c.label() == "Brightness"
+                || controls
+                    .iter()
+                    .filter(|other| other.label() == c.label())
+                    .count()
+                    != 1
+        })
+    {
+        return Vec::new();
+    }
+    controls
+}
+
 impl Plan {
+    /// Batch existing catalog controls, never invent a global USB selector.
+    /// The ordinary session preflight, readback and rollback still apply.
+    pub fn fixed_brightness(pid: u16, actual: &[(Control, Value)], raw: u8) -> Result<Self> {
+        let controls = fixed_brightness_controls(pid);
+        ensure!(
+            !controls.is_empty() && super::strips::spec(pid).is_none(),
+            "No live lighting endpoint on this connection"
+        );
+        let mut edits = Vec::new();
+        for control in controls {
+            let mut rows = actual.iter().filter(|(c, _)| *c == control);
+            let Some(&(_, previous @ Value::Brightness(_))) = rows.next() else {
+                bail!("Read the live brightness levels first");
+            };
+            ensure!(rows.next().is_none(), "Ambiguous lighting zone");
+            edits.push(Change {
+                pid,
+                control,
+                previous,
+                next: Value::Brightness(raw),
+            });
+        }
+        ensure!(
+            edits.iter().any(|c| c.previous != c.next),
+            "All live zones already match"
+        );
+        Ok(Self {
+            pid,
+            edits,
+            zones: Vec::new(),
+            global_wave: false,
+            shared_argb: None,
+            stored: None,
+            write_only: None,
+        })
+    }
+
+    pub fn fixed_brightness_only(&self) -> bool {
+        if !self.zones.is_empty()
+            || self.edits.is_empty()
+            || super::strips::spec(self.pid).is_some()
+        {
+            return false;
+        }
+        let controls = fixed_brightness_controls(self.pid);
+        controls.len() == self.edits.len()
+            && controls.iter().zip(&self.edits).all(|(control, edit)| {
+                *control == edit.control
+                    && edit.pid == self.pid
+                    && matches!(edit.next, Value::Brightness(_))
+            })
+    }
     pub(super) fn argb_native(ports: super::strips::Ports, mask: u16, effect: Value) -> Self {
         Self {
             pid: super::strips::USB,
@@ -426,6 +561,20 @@ impl Plan {
             stored: None,
             write_only: Some(action),
         }
+    }
+
+    /// A one-shot keyboard gesture. Even when the regular controls are
+    /// linked, this button never changes the lid or a profile.
+    pub fn edition_orange(
+        pid: u16,
+        actual: &[(Control, Value)],
+        panel: &scenes::Panel,
+    ) -> Option<Self> {
+        if pid != panel.pid || !panel.edition_orange() {
+            return None;
+        }
+        let frame = static_frame::Frame::orange(pid, actual)?;
+        Some(Self::temporary(pid, WriteOnly::Static(frame)))
     }
 
     /// Review the keyboard zone alone. Even when the lid was read with
@@ -580,6 +729,20 @@ impl Plan {
             stored.approved = true;
         }
     }
+    /// Only the explicit approval of this particular confirmation counts.
+    pub fn approve_review(&mut self) {
+        self.approve_storage();
+        if let Some(WriteOnly::Picture(picture)) = &mut self.write_only {
+            picture.approved = true;
+        }
+    }
+
+    pub fn picture(&self) -> Option<&matrix::still::Still> {
+        match self.write_only.as_ref()? {
+            WriteOnly::Picture(picture) => Some(picture),
+            _ => None,
+        }
+    }
     fn guard(&self, l: &mut Link, baseline: Option<u8>) -> Result<()> {
         if let Some(stored) = &self.stored {
             let slot = &stored.request.slot;
@@ -616,19 +779,17 @@ impl Plan {
         control: Control,
         old: Value,
         new: Value,
-        attempted: impl FnOnce(),
     ) -> Result<()> {
+        if self.fixed_brightness_only() {
+            return control.change_from(l, old, new, baseline, None, &mut None);
+        }
         if matches!(control, Control::Brightness { .. }) {
             // Pin the reviewed bank even if the user cycles profiles during
             // verification. A late acknowledgement only warrants another GET.
             let slot = baseline.unwrap_or(1);
-            ensure!(
-                control.read_at(l, slot)? == old,
-                "Lighting changed since the last read"
-            );
+            ensure!(control.read_at(l, slot)? == old, StaleLighting);
             self.verify_zones(l)?;
             onboard::guard(l, baseline)?;
-            attempted();
             control.write_at(l, slot, old, new)?;
             ensure!(
                 control.backlight_after_write(l, slot, old)? == new,
@@ -637,11 +798,9 @@ impl Plan {
             Ok(())
         } else if let Some(request) = self.storage() {
             let slot = request.slot.id;
-            attempted();
             control.write_at(l, slot, old, new)?;
             l.confirm(|l| Ok(control.read_at(l, slot)? == new), control.label())
         } else {
-            attempted();
             control.change(l, old, new)
         }
     }
@@ -659,6 +818,7 @@ impl Plan {
                 == Some(match action {
                     WriteOnly::Static(frame) => Value::Effect(1, frame.color),
                     WriteOnly::Standard(command) => command.effect,
+                    WriteOnly::Picture(_) => return false,
                 });
         }
         !self.edits.is_empty()
@@ -705,6 +865,7 @@ impl Plan {
             msg.push_str(&match action {
                 WriteOnly::Static(frame) => frame.confirmation(),
                 WriteOnly::Standard(command) => command.confirmation(),
+                WriteOnly::Picture(picture) => picture.confirmation(),
             });
         }
         for c in self.edits.iter().filter(|c| c.previous != c.next) {
@@ -735,6 +896,10 @@ impl Plan {
         msg
     }
     fn verify_zones(&self, l: &mut Link) -> Result<()> {
+        if self.fixed_brightness_only() {
+            // Fixed catalog controls are not discovered Chroma regions.
+            return Ok(());
+        }
         let mut all = Vec::new();
         for c in &PRODUCTS[&self.pid].controls {
             if let Control::Chroma(tx) = c {
@@ -748,6 +913,17 @@ impl Plan {
         Ok(())
     }
 }
+
+// These single-command edits cannot roll back. A SET that reached
+// the transport without an acknowledgement is still unconfirmed.
+fn single_write_evidence(progress: EditWrite) -> Option<WriteEvidence> {
+    match progress {
+        EditWrite::NotSent => Some(WriteEvidence::NotSent),
+        EditWrite::Attempted => None,
+        EditWrite::Acknowledged => Some(WriteEvidence::Sent),
+    }
+}
+
 impl Session {
     /// Require a restorable preset from every slot-addressed zone. The
     /// single-zone exception in read_static_color requires a separate
@@ -846,40 +1022,49 @@ impl Session {
     pub fn apply_quick_lighting_observed(
         &mut self,
         plan: Plan,
-        evidence: &mut Option<super::WriteEvidence>,
+        evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
-        *evidence = Some(super::WriteEvidence::NotSent);
+        *evidence = Some(WriteEvidence::NotSent);
         ensure!(
             plan.stored.as_ref().is_none_or(|s| s.approved),
             "Review and confirm the onboard color before saving"
+        );
+        ensure!(
+            plan.picture().is_none_or(|p| p.approved),
+            "Review this Studio picture first."
         );
         let (mut l, allowed) = self.0.take().context("Read controls first")?;
         let slot = self.2.take();
         ensure!(
             l.pid == plan.pid
                 && (scenes::candidate(l.pid)
+                    || plan.fixed_brightness_only()
                     || monochrome(l.pid)
                     || (matrix::supported(l.pid)
-                        && matches!(plan.write_only, Some(WriteOnly::Standard(_))))),
+                        && matches!(
+                            plan.write_only,
+                            Some(WriteOnly::Standard(_) | WriteOnly::Picture(_))
+                        ))),
             "Wrong lighting connection"
         );
         plan.guard(&mut l, slot)?;
         if let Some((ports, mask, next)) = plan.shared_argb {
-            let mut attempted = false;
-            let result = scenes::set_argb_native(&mut l, ports, mask, next, &mut attempted, |l| {
+            let mut progress = EditWrite::NotSent;
+            let result = scenes::set_argb_native(&mut l, ports, mask, next, &mut progress, |l| {
                 plan.guard(l, slot)
             });
-            if attempted {
-                *evidence = Some(super::WriteEvidence::Sent);
-            }
+            *evidence = single_write_evidence(progress);
             return result;
         }
         if let Some(action) = &plan.write_only {
             if plan.edits.is_empty() {
-                *evidence = None;
+                if plan.picture().is_none() {
+                    *evidence = None;
+                }
                 return match action {
                     WriteOnly::Static(frame) => frame.apply(&mut l, &allowed),
                     WriteOnly::Standard(command) => command.apply(&mut l, &allowed),
+                    WriteOnly::Picture(picture) => picture.apply(&mut l, &allowed, evidence),
                 };
             }
             let WriteOnly::Static(frame) = action else {
@@ -904,13 +1089,9 @@ impl Session {
             // One SET, with no rollback or retry. The slot's previous
             // contents are unknown even when a fresh GET looks identical.
             let next = Value::Effect(1, stored.request.color);
-            let (result, sent) =
-                crate::link::observe_edit(|| control.write_at(&mut l, id, stored.live, next));
-            *evidence = match sent {
-                crate::link::EditWrite::NotSent => Some(super::WriteEvidence::NotSent),
-                crate::link::EditWrite::Attempted => None,
-                crate::link::EditWrite::Acknowledged => Some(super::WriteEvidence::Sent),
-            };
+            let (result, sent, _) =
+                track_edit(l.pid, || control.write_at(&mut l, id, stored.live, next));
+            *evidence = single_write_evidence(sent);
             return result;
         }
         for c in &plan.edits {
@@ -918,7 +1099,7 @@ impl Session {
             ensure!(
                 allowed.contains(&(c.control, live))
                     && c.control.read_checked(&mut l, slot)? == live,
-                "Lighting changed since the last read"
+                StaleLighting
             );
             if plan.stored.is_some() {
                 ensure!(
@@ -949,15 +1130,14 @@ impl Session {
             plan.guard(&mut l, slot)?;
             let next = plan.edits[0].next;
             let expected: Vec<_> = plan.edits.iter().map(|c| (c.control, c.previous)).collect();
-            let mut attempted = false;
-            let result = global_wave_set(&mut l, next, &expected, &mut attempted, |l| {
-                plan.guard(l, slot)
+            let (result, sent, may_have_changed) = track_edit(l.pid, || {
+                global_wave_set(&mut l, next, &expected, |l| plan.guard(l, slot))
             });
-            if attempted {
+            if sent != EditWrite::NotSent {
                 *evidence = None;
             }
             if let Err(error) = result {
-                if !attempted {
+                if !may_have_changed {
                     return Err(error);
                 }
                 plan.guard(&mut l, slot)?;
@@ -967,10 +1147,9 @@ impl Session {
                 let mut current = Vec::new();
                 for c in &plan.edits {
                     let actual = plan.read(&mut l, c.control, slot)?;
-                    ensure!(
-                        actual == c.previous || actual == next,
-                        "{error:#}. Lighting changed; check device"
-                    );
+                    if actual != c.previous && actual != next {
+                        return Err(error).context("Lighting changed during recovery");
+                    }
                     changed |= actual != c.previous;
                     current.push((c.control, actual));
                 }
@@ -978,13 +1157,14 @@ impl Session {
                     return Err(error);
                 }
                 if let Some(previous) = previous_wave {
-                    global_wave_set(&mut l, previous, &current, &mut false, |l| {
-                        plan.guard(l, slot)
-                    })?;
+                    global_wave_set(&mut l, previous, &current, |l| plan.guard(l, slot))?;
                 } else {
                     for c in &plan.edits {
                         if plan.read(&mut l, c.control, slot)? == next && next != c.previous {
-                            plan.change(&mut l, slot, c.control, next, c.previous, || {})?;
+                            // These are live effects. A profile switch can replace
+                            // the remaining zones while the first one is restored.
+                            plan.guard(&mut l, slot)?;
+                            plan.change(&mut l, slot, c.control, next, c.previous)?;
                         }
                     }
                 }
@@ -993,7 +1173,7 @@ impl Session {
             plan.guard(&mut l, slot)?;
             return Ok(());
         }
-        let mut attempted = Vec::new();
+        let mut rollback = Vec::new();
         let write = (|| -> Result<()> {
             for c in plan.edits.iter().filter(|c| c.previous != c.next) {
                 plan.guard(&mut l, slot)?;
@@ -1004,12 +1184,19 @@ impl Session {
                         "Stored or live color changed. Review again."
                     );
                 }
-                plan.change(&mut l, slot, c.control, c.previous, c.next, || {
-                    // A later failure can trigger a partial rollback. Do not
-                    // describe a transient value from before that rollback.
+                // The final GET, capability checks and receiver can still
+                // stop this zone before its SET. A rejected SET was sent,
+                // but neither case authorizes undoing another editor's value.
+                let (result, sent, may_have_changed) = track_edit(l.pid, || {
+                    plan.change(&mut l, slot, c.control, c.previous, c.next)
+                });
+                if sent != EditWrite::NotSent {
                     *evidence = None;
-                    attempted.push(*c)
-                })?;
+                }
+                if may_have_changed {
+                    rollback.push(c);
+                }
+                result?;
             }
             for c in &plan.edits {
                 ensure!(
@@ -1027,26 +1214,32 @@ impl Session {
             Ok(())
         })();
         if let Err(e) = write {
+            if rollback.is_empty() {
+                return Err(e);
+            }
             if let Some(previous) = previous_wave.filter(|_| global_route) {
                 plan.guard(&mut l, slot)?;
                 let mut current = Vec::new();
                 for c in &plan.edits {
                     let actual = plan.read(&mut l, c.control, slot)?;
-                    ensure!(
-                        actual == c.previous || actual == c.next,
-                        "{e:#}. Lighting changed; check device"
-                    );
+                    // Wave affects every zone. An untouched zone must
+                    // still hold the original Wave, even if a rival chose
+                    // exactly the preset in our plan.
+                    let expected = rollback
+                        .iter()
+                        .any(|edit| edit.control == c.control && edit.next == actual);
+                    if actual != previous && !expected {
+                        return Err(e).context("Lighting changed during recovery");
+                    }
                     current.push((c.control, actual));
                 }
-                if !attempted.is_empty() && current.iter().any(|&(_, value)| value != previous) {
-                    global_wave_set(&mut l, previous, &current, &mut false, |l| {
-                        plan.guard(l, slot)
-                    })?;
+                if current.iter().any(|&(_, value)| value != previous) {
+                    global_wave_set(&mut l, previous, &current, |l| plan.guard(l, slot))?;
                 }
                 return Err(e);
             }
             let mut uncertain = 0;
-            for c in attempted.iter().rev() {
+            for c in rollback.iter().rev() {
                 let restore = (|| -> Result<()> {
                     plan.guard(&mut l, slot)?;
                     let actual = plan.read(&mut l, c.control, slot)?;
@@ -1057,14 +1250,15 @@ impl Session {
                         actual == c.next && !matches!(c.previous, Value::Effect(8, _)),
                         "Previous lighting cannot be restored"
                     );
-                    plan.change(&mut l, slot, c.control, c.next, c.previous, || {})
+                    plan.change(&mut l, slot, c.control, c.next, c.previous)
                 })();
                 uncertain += usize::from(restore.is_err());
             }
-            ensure!(
-                uncertain == 0,
-                "{e:#}. Check lighting on {uncertain} zone settings that could not be restored."
-            );
+            if uncertain > 0 {
+                return Err(e).with_context(|| {
+                    format!("Lighting recovery incomplete. Check the affected zones ({uncertain})")
+                });
+            }
             return Err(e);
         }
         *evidence = None;
@@ -1076,6 +1270,47 @@ mod tests {
     use super::*;
     const TX: u8 = 0x1f;
     const ZONES: [u8; 2] = [4, 5];
+    #[test]
+    fn fixed_brightness_requires_complete_verified_channels() -> Result<()> {
+        for pid in [0x59, 0x5a, 0x60, 0x6f, 0x70] {
+            let controls = fixed_brightness_controls(pid);
+            assert_eq!(controls.len(), 4);
+            let actual: Vec<_> = controls
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, Value::Brightness(20 + i as u8)))
+                .collect();
+            let plan = Plan::fixed_brightness(pid, &actual, 150)?;
+            assert!(plan.fixed_brightness_only());
+            assert_eq!(plan.live_edits().len(), controls.len());
+            for (edit, &(c, old)) in plan.live_edits().iter().zip(&actual) {
+                assert!(edit.control == c && edit.previous == old);
+                assert_eq!(edit.next, Value::Brightness(150));
+            }
+            assert!(Plan::fixed_brightness(pid, &actual[1..], 150).is_err());
+            let mut duplicate = actual.clone();
+            duplicate.push(actual[0]);
+            assert!(Plan::fixed_brightness(pid, &duplicate, 150).is_err());
+        }
+        assert!(fixed_brightness_controls(0xffff).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn fixed_brightness_discovery_uses_catalog_capabilities() -> Result<()> {
+        for pid in [0x43, 0x6e, 0x71] {
+            let controls = fixed_brightness_controls(pid);
+            assert_eq!(controls.len(), 2);
+            let actual: Vec<_> = controls
+                .iter()
+                .map(|&c| (c, Value::Brightness(20)))
+                .collect();
+            assert!(Plan::fixed_brightness(pid, &actual, 150)?.fixed_brightness_only());
+        }
+        // A global stored value is not a third independent channel.
+        assert!(fixed_brightness_controls(0xcc).is_empty());
+        assert!(fixed_brightness_controls(0xcd).is_empty());
+        Ok(())
+    }
     #[test]
     fn basilisk_global_wave_uses_only_verified_routes_and_complete_zones() {
         let wave = Value::Preset(presets::Preset::Wave {
@@ -1149,6 +1384,7 @@ mod tests {
             reads: Vec<u8>,
             wave: bool,
             partial: bool,
+            status: u8,
         }
         struct Mock {
             state: Rc<RefCell<State>>,
@@ -1183,7 +1419,7 @@ mod tests {
                     _ => panic!("Unexpected Wave packet"),
                 };
                 let mut r = *b;
-                r[0] = 2;
+                r[0] = if b[7] == 2 { s.status } else { 2 };
                 r[5] = value.len() as u8;
                 r[8..8 + value.len()].copy_from_slice(&value);
                 r[88] = r[2..88].iter().fold(0, |a, b| a ^ b);
@@ -1194,9 +1430,12 @@ mod tests {
                 Ok(self.reply)
             }
         }
-        for partial in [false, true] {
+        // A timeout can be resolved by reading every zone. A refusal
+        // cannot, even when another controller selected the same Wave.
+        for (status, partial) in [(2, false), (2, true), (4, false), (4, true), (5, false)] {
             let state = Rc::new(RefCell::new(State {
                 partial,
+                status,
                 ..Default::default()
             }));
             let mut link = Link {
@@ -1223,19 +1462,91 @@ mod tests {
                     )
                 })
                 .collect();
-            let mut attempted = false;
-            assert_eq!(
-                global_wave_set(&mut link, wave, &expected, &mut attempted, |_| Ok(())).is_ok(),
-                !partial
-            );
-            assert!(attempted);
+            let (result, sent, may_have_changed) = track_edit(link.pid, || {
+                global_wave_set(&mut link, wave, &expected, |_| Ok(()))
+            });
+            assert_eq!(result.is_ok(), !partial && status != 5);
+            assert!(sent != EditWrite::NotSent);
+            assert_eq!(sent == EditWrite::Acknowledged, status == 2);
+            assert_eq!(may_have_changed, status != 5);
             let state = state.borrow();
             assert_eq!(state.writes, [vec![0, 0, 4, 1, 40, 0]]);
-            assert_eq!(state.reads, [1, 4, 10, 1, 4, 10]);
+            if status == 5 {
+                assert_eq!(state.reads, [1, 4, 10]);
+            } else {
+                assert_eq!(state.reads, [1, 4, 10, 1, 4, 10]);
+            }
         }
         Ok(())
     }
 
+    #[test]
+    fn separate_keyboard_effect_requires_exact_blade_zones_and_a_known_keyboard_mode() {
+        let keyboard = Control::Effect {
+            tx: TX,
+            zone: 5,
+            mask: 0x10f,
+        };
+        let mut actual = vec![
+            (Control::Zone { tx: TX, zone: 5 }, Value::Brightness(120)),
+            (Control::Zone { tx: TX, zone: 4 }, Value::Brightness(80)),
+            (keyboard, Value::Effect(3, [0; 3])),
+        ];
+        let available = Zone::separate_keyboard_effect;
+        let mut eligible = 0;
+        for p in PRODUCTS.values() {
+            let expected = p.family == "Laptop"
+                && p.controls.contains(&Control::BladeBrightness)
+                && p.controls
+                    .contains(&Control::System(crate::catalog::system::Field::Lid))
+                && p.controls.contains(&Control::Chroma(TX));
+            assert_eq!(
+                available(p.pid, &actual),
+                expected.then_some(keyboard),
+                "{:04X}",
+                p.pid
+            );
+            eligible += usize::from(expected);
+        }
+        assert_eq!(eligible, 26);
+        let pid = static_frame::PID;
+        // The linked editor still requires the unreadable lid.
+        assert!(Plan::build(pid, &actual, None, Some(Value::Effect(2, [3, 9, 4]))).is_err());
+        for i in 0..actual.len() {
+            let mut invalid = actual.clone();
+            invalid.remove(i);
+            assert!(available(pid, &invalid).is_none());
+            invalid.extend([actual[i], actual[i]]);
+            assert!(available(pid, &invalid).is_none());
+        }
+        for extra in [
+            (Control::Zone { tx: TX, zone: 1 }, Value::Brightness(99)),
+            (
+                Control::Effect {
+                    tx: TX,
+                    zone: 4,
+                    mask: 0x10f,
+                },
+                Value::Effect(1, [1; 3]),
+            ),
+            (
+                Control::Effect {
+                    tx: 0xff,
+                    zone: 4,
+                    mask: 0x10f,
+                },
+                Value::Effect(1, [1; 3]),
+            ),
+        ] {
+            actual.push(extra);
+            assert!(available(pid, &actual).is_none());
+            actual.pop();
+        }
+        actual[2].1 = Value::Effect(8, [0; 3]);
+        assert_eq!(available(pid, &actual), Some(keyboard));
+        actual[2].1 = Value::Effect(3, [1; 3]);
+        assert!(available(pid, &actual).is_none());
+    }
     #[test]
     fn only_a_single_known_keyboard_backlight_uses_the_profile_control() {
         for p in PRODUCTS.values() {

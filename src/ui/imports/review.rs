@@ -4,6 +4,10 @@ use super::*;
 use crate::model::reuse::{self, Choices, Match};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
+mod fields;
+pub(in crate::ui) use fields::Panel as Fields;
+mod installed;
+mod stick;
 
 pub(in crate::ui) enum Data {
     Macros(synapse::Group),
@@ -23,6 +27,7 @@ impl Data {
         model: &Model,
         before: &Library,
         choices: &Choices,
+        fields: &mut synapse::profiles::FieldReview,
     ) -> Result<(Library, String)> {
         match self {
             Self::Macros(group) => synapse::merge_selected(before, group, choices),
@@ -31,8 +36,13 @@ impl Data {
                 product,
                 profiles,
                 macros,
-            } => snapshot.preview(dir, before, *product, *profiles, *macros, choices),
-            Self::Profiles(file) => file.merge_selected(before, model, choices),
+            } => {
+                let change =
+                    snapshot.preview(dir, before, *product, *profiles, *macros, choices)?;
+                *fields = std::mem::take(&mut snapshot.fields);
+                Ok(change)
+            }
+            Self::Profiles(file) => file.merge_reviewed(before, model, choices, Some(fields)),
         }
     }
 }
@@ -52,7 +62,17 @@ impl Original {
     }
 
     fn new(data: Data, after: &Library) -> Self {
-        let calls = after
+        let mut original = Self {
+            data,
+            folders: Default::default(),
+            calls: BTreeMap::new(),
+        };
+        original.reset_matching(after);
+        original
+    }
+
+    fn reset_matching(&mut self, after: &Library) {
+        self.calls = after
             .macros
             .iter()
             .filter_map(|m| {
@@ -60,11 +80,7 @@ impl Original {
                 (!children.is_empty()).then(|| (m.name.clone(), children))
             })
             .collect();
-        Self {
-            data,
-            folders: after.folders.clone(),
-            calls,
-        }
+        self.folders.clone_from(&after.folders);
     }
 
     // A same-name caller can now resolve to its previously saved copy.
@@ -74,7 +90,7 @@ impl Original {
         for seq in added {
             if let Some(calls) = self.calls.get_mut(&seq.name) {
                 for (child, current) in calls.iter_mut().zip(Self::children(seq)) {
-                    if !choices.0.contains_key(child) {
+                    if !choices.aliases.contains_key(child) {
                         child.clone_from(current);
                     }
                 }
@@ -91,16 +107,103 @@ impl Original {
                 .get(name)
                 .into_iter()
                 .flatten()
-                .map(|n| choices.0.get(n).unwrap_or(n))
+                .map(|n| choices.aliases.get(n).unwrap_or(n))
         };
-        for (source, target) in &choices.0 {
+        for (source, target) in &choices.aliases {
             ensure!(
-                !choices.0.contains_key(target) && calls(source).eq(calls(target)),
+                !choices.aliases.contains_key(target) && calls(source).eq(calls(target)),
                 "The targets of “{source}” and “{target}” no longer match. Keep the caller's name or restore the previous child selection."
             );
         }
         Ok(())
     }
+}
+
+/// Both portable files and Synapse databases can contain a valid action
+/// that is too wide for an older analog slot. Keep it editable locally.
+struct OversizedKey {
+    device: &'static crate::catalog::Product,
+    profile: String,
+    shift: bool,
+    key: &'static crate::product::Input,
+}
+
+// Include only new or changed dual steps. Leaving this out of the summary
+// would make a pair of local outputs look like one onboard assignment.
+fn dual_steps(before: &Library, after: &Library) -> Vec<String> {
+    use crate::game_keys::depth::{Mappings, stages};
+    let mut rows = Vec::new();
+    for (&model, set) in &after.products {
+        let Some(p) = crate::catalog::PRODUCTS.get(&model) else {
+            continue;
+        };
+        for (name, prefs) in &set.preferences {
+            let Some(current) = Mappings::get(prefs) else {
+                continue;
+            };
+            let previous = before
+                .products
+                .get(&model)
+                .and_then(|s| s.preferences.get(name))
+                .and_then(Mappings::get);
+            for (key, rule) in &current.0 {
+                let Some(pair) = rule.stages() else { continue };
+                if previous.and_then(|m| m.0.get(key)) == Some(rule) {
+                    continue;
+                }
+                let Some(input) = p.layout().buttons.iter().find(|b| b.id == *key) else {
+                    continue;
+                };
+                let points = pair.stages.map(|s| {
+                    format!(
+                        "{}  ↓{:.1}  ↑{:.1} mm",
+                        notice(s.output.summary()),
+                        f32::from(stages::tenths(model, s.press)) / 10.,
+                        f32::from(stages::tenths(model, s.release)) / 10.
+                    )
+                });
+                rows.push(format!(
+                    "{} · {name} · {} · {}",
+                    p.name,
+                    input_location(p, input),
+                    points.join("  →  ")
+                ));
+            }
+        }
+    }
+    rows
+}
+
+fn oversized_keys(before: &Library, after: &Library) -> Vec<OversizedKey> {
+    let mut issues = Vec::new();
+    for (&model, set) in &after.products {
+        let Some(p) = crate::catalog::PRODUCTS.get(&model) else {
+            continue;
+        };
+        for (profile, layers) in &set.entries {
+            let old = before
+                .products
+                .get(&model)
+                .and_then(|s| s.entries.get(profile));
+            for (i, layer) in layers.iter().enumerate() {
+                for (id, a) in layer {
+                    if a.binding.kind == ActionKind::TurboKey
+                        && old.and_then(|layers| layers[i].get(id)) != Some(a)
+                        && let Some(key) = p.layout().buttons.iter().find(|b| b.id == *id)
+                        && crate::catalog::buttons::exceeds_payload(p, key, &a.binding)
+                    {
+                        issues.push(OversizedKey {
+                            device: p,
+                            profile: profile.clone(),
+                            shift: i == 1,
+                            key,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    issues
 }
 
 pub(in crate::ui) struct Change {
@@ -109,7 +212,13 @@ pub(in crate::ui) struct Change {
     pub after: Library,
     pub report: String,
     pub macros_only: bool,
+    oversized: Vec<OversizedKey>,
+    dual: Vec<String>,
+    sticks: Vec<stick::Review>,
     selection: selection::Selection,
+    picker: installed::Picker,
+    fields: fields::Panel,
+    switches: profiles::pending::Review,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
     match_page: usize,
@@ -120,7 +229,7 @@ pub(in crate::ui) struct Change {
 
 impl Change {
     pub(in crate::ui) fn database(
-        before: Library,
+        before: Destination,
         model: &'static Model,
         dir: &std::path::Path,
         product: Option<u16>,
@@ -141,13 +250,19 @@ impl Change {
     }
 
     pub(in crate::ui) fn read(
-        before: Library,
+        before: Destination,
         model: &'static Model,
         mut data: Data,
         dir: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let choices = Choices::default();
-        let (after, report) = data.stage(dir, model, &before, &choices)?;
+        let Destination {
+            library: before,
+            links,
+        } = before;
+        let mut choices = Choices::protecting(links);
+        choices.begin_review();
+        let mut fields = fields::Panel::default();
+        let (after, report) = data.stage(dir, model, &before, &choices, &mut fields.review)?;
         let mut rows = reuse::matches(&before, &after);
         if !rows.is_empty() {
             references(&before, &after, &mut rows);
@@ -162,32 +277,52 @@ impl Change {
                     ..
                 }
         );
-        let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
+        let picker = installed::Picker::new(&data, dir);
+        let original =
+            (!rows.is_empty() || picker.available).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
+            oversized: oversized_keys(&before, &after),
+            dual: dual_steps(&before, &after),
+            sticks: stick::reviews(&before, &after),
             model,
             before,
             after,
             report,
             macros_only,
             selection: Default::default(),
+            picker,
+            fields,
+            switches: Default::default(),
             original,
             rows,
             match_page: 0,
+            applied: choices.clone(),
             choices,
-            applied: Choices::default(),
             invalid: None,
         })
     }
 
     pub(in crate::ui) fn pending(&self) -> bool {
-        self.choices != self.applied
+        self.picker.pending || self.choices != self.applied
     }
 
     pub(in crate::ui) fn can_refresh(&self) -> bool {
-        self.invalid.is_none()
+        self.invalid.is_none() && self.picker.ready()
     }
     pub(in crate::ui) fn can_save(&self) -> bool {
-        !self.pending() && self.invalid.is_none() && self.selection.ready()
+        !self.pending() && self.can_refresh() && self.selection.ready()
+    }
+
+    pub(super) fn prepare_save(&mut self, links: Option<&BTreeSet<String>>) -> Result<()> {
+        self.apply_selection()?;
+        ensure!(
+            self.after.preserves_macro_links(&self.before, links),
+            "The library or desktop settings changed. Reopen UnSynapsed before saving."
+        );
+        self.after
+            .folders
+            .record_new(&self.before, &self.after.macros);
+        Ok(())
     }
 
     pub(in crate::ui) fn apply_selection(&mut self) -> Result<()> {
@@ -199,12 +334,27 @@ impl Change {
             self.selection
                 .apply(&self.before, &mut self.after, &mut self.report)?;
         }
+        for review in &self.sticks {
+            review.apply(&mut self.after)?;
+        }
+
+        self.switches
+            .apply(&mut self.after, self.before.pending_switches.len())?;
         Ok(())
     }
 
     pub(in crate::ui) fn refresh(mut self) -> Result<Self> {
         self.refresh_in_place()?;
         Ok(self)
+    }
+
+    pub(super) fn refresh_dialog(self) -> Result<Self> {
+        if !self.picker.pending {
+            return self.refresh();
+        }
+        let (mut change, error) = self.refresh_recoverable();
+        change.invalid = error;
+        Ok(change)
     }
 
     // Keep the last preview and the user's choices on a recoverable error.
@@ -214,13 +364,15 @@ impl Change {
     }
 
     fn refresh_in_place(&mut self) -> Result<()> {
+        ensure!(self.picker.ready(), "Select at least one profile");
         let original = self.original.as_mut().context("No import to review")?;
         original.check(&self.choices)?;
+        let mut fields = Default::default();
         let (mut after, mut report) =
             original
                 .data
-                .stage(None, self.model, &self.before, &self.choices)?;
-        for (source, target) in &self.choices.0 {
+                .stage(None, self.model, &self.before, &self.choices, &mut fields)?;
+        for (source, target) in &self.choices.aliases {
             ensure!(
                 !after.macros.iter().any(|m| &m.name == source)
                     && after.macros.iter().filter(|m| &m.name == target).count() == 1,
@@ -229,10 +381,16 @@ impl Change {
             report.push_str(&format!("\nReuse · {source} → {target}"));
         }
         let added = &after.macros[self.before.macros.len()..];
-        self.selection.redirect(&self.choices.0);
+        if self.picker.pending {
+            // Selecting fewer profiles can change which GUID gets a
+            // particular local name. Forget the previous collision graph.
+            original.reset_matching(&after);
+            self.picker.pending = false;
+        }
+        self.selection.redirect(&self.choices.aliases);
         self.selection.refresh(added);
         original.update_calls(added, &self.choices);
-        if !self.choices.0.is_empty() {
+        if !self.choices.aliases.is_empty() {
             // Two source entries can now point to one new target. Keep that
             // target's own delay mode, folder and date, never the alias's.
             after.folders.clone_from(&self.before.folders);
@@ -245,15 +403,39 @@ impl Change {
             references(&self.before, &after, &mut available);
         }
         self.rows
-            .retain(|row| self.choices.0.contains_key(&row.incoming));
+            .retain(|row| self.choices.aliases.contains_key(&row.incoming));
         self.rows.extend(available);
+        // Names can be reassigned across account roots or by a different
+        // macro reuse choice. Never redirect an earlier manual destination.
+        if after.pending_switches != self.after.pending_switches
+            || after.products != self.after.products
+            || after.profiles != self.after.profiles
+        {
+            self.switches = Default::default();
+        }
+        self.fields.review = fields;
         self.report = report;
+        self.oversized = oversized_keys(&self.before, &after);
+        self.dual = dual_steps(&self.before, &after);
+        self.sticks = stick::reviews(&self.before, &after);
         self.after = after;
         self.applied = self.choices.clone();
         Ok(())
     }
 
     pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
+        if let Some(source) = self.picker.source {
+            caption(ui, source);
+        }
+        if let Some(original) = &mut self.original
+            && self.picker.show(ui, &mut original.data)
+        {
+            self.choices.begin_review();
+            self.applied.aliases.clear();
+            self.rows.clear();
+            self.match_page = 0;
+            self.invalid = None;
+        }
         if self.macros_only && !self.pending() {
             self.selection
                 .show(ui, &self.after.macros[self.before.macros.len()..]);
@@ -262,7 +444,8 @@ impl Change {
             .rows
             .iter()
             .filter(|row| {
-                self.selection.includes(&row.incoming) || self.applied.0.contains_key(&row.incoming)
+                self.selection.includes(&row.incoming)
+                    || self.applied.aliases.contains_key(&row.incoming)
             })
             .collect::<Vec<_>>();
         if !rows.is_empty() {
@@ -303,12 +486,12 @@ impl Change {
             {
                 ui.separator();
                 ui.push_id(&row.incoming, |ui| {
-                    let chosen = self.choices.0.get(&row.incoming).cloned();
+                    let chosen = self.choices.aliases.get(&row.incoming).cloned();
                     if ui
                         .radio(chosen.is_none(), trf!("Keep “{0}”", row.incoming))
                         .clicked()
                     {
-                        changed |= self.choices.0.remove(&row.incoming).is_some();
+                        changed |= self.choices.aliases.remove(&row.incoming).is_some();
                     }
                     let mut candidates = |ui: &mut Ui| {
                         for candidate in row.candidates.iter() {
@@ -320,7 +503,7 @@ impl Change {
                                 .clicked()
                             {
                                 self.choices
-                                    .0
+                                    .aliases
                                     .insert(row.incoming.clone(), candidate.clone());
                                 changed = true;
                             }
@@ -353,13 +536,58 @@ impl Change {
             }
             ui.separator();
         }
-        if let Some(error) = &self.invalid {
+        if !self.picker.ready() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                tr("Select at least one profile"),
+            );
+        } else if let Some(error) = &self.invalid {
             ui.colored_label(Color32::LIGHT_RED, notice(error));
         } else if self.pending() {
             ui.label(tr(
                 "Update the preview to check the final names and assignments before saving.",
             ));
         } else {
+            if !self.oversized.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, assignment::turbo_key_limit());
+                for issue in &self.oversized {
+                    let layer = if issue.shift {
+                        "Hypershift"
+                    } else {
+                        tr("Standard")
+                    };
+                    caption(
+                        ui,
+                        format!(
+                            "{} · {} · {layer} · {}",
+                            issue.device.name,
+                            issue.profile,
+                            input_location(issue.device, issue.key)
+                        ),
+                    );
+                }
+            }
+            if !self.dual.is_empty() {
+                ui.strong(tr("Dual-step actuation"));
+                caption(
+                    ui,
+                    tr(
+                        "Local profile only. Choose a game and test the switches in Customize → Local key playback. The keyboard keeps its normal action when playback is off.",
+                    ),
+                );
+                for row in &self.dual {
+                    ui.add(Label::new(row).wrap());
+                }
+                ui.separator();
+            }
+            let expanded = self.sticks.len() <= 2;
+            for review in &mut self.sticks {
+                review.show(ui, &self.after, expanded);
+            }
+
+            self.switches
+                .show(ui, &self.after, self.before.pending_switches.len(), true);
+            self.fields.show(ui);
             let details = self.selection.details(&self.report);
             if !details.is_empty() {
                 ui.add(Label::new(notice(details)).wrap());
@@ -472,6 +700,49 @@ mod tests {
     }
 
     #[test]
+    fn portable_review_identifies_only_new_oversized_keys_and_keeps_the_action() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut source = Library::default();
+        let mut layers = crate::product::Layers::default();
+        for (layer, kind) in layers
+            .iter_mut()
+            .zip([ActionKind::TurboMouse, ActionKind::TurboKey])
+        {
+            layer.insert(
+                "KEY_A".into(),
+                Assignment {
+                    name: None,
+                    binding: Binding::new(kind),
+                },
+            );
+        }
+        let pid = 0x0266;
+        source
+            .products
+            .entry(pid)
+            .or_default()
+            .entries
+            .insert("Scene".into(), layers.clone());
+        let path = File::library(&source, pid)?.export(dir.path())?;
+        let change = Change::read(
+            Library::default().into(),
+            route(WIRED).model,
+            Data::Profiles(Box::new(File::open(&path, None)?)),
+            None,
+        )?;
+        assert_eq!(change.oversized.len(), 1);
+        let issue = &change.oversized[0];
+        assert_eq!(
+            (issue.profile.as_str(), issue.key.id.as_str(), issue.shift),
+            ("Scene", "KEY_A", true)
+        );
+        assert_eq!(change.after.products[&pid].entries["Scene"], layers);
+        assert!(change.can_save());
+        assert!(oversized_keys(&change.after, &change.after).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn portable_reuse_lists_each_layer_and_caller_and_keeps_existing_profiles_and_metadata()
     -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -518,7 +789,7 @@ mod tests {
             let path = File::library(&source, pid)?.export(dir.path())?;
             let preview = |lib: &Library| {
                 Change::read(
-                    lib.clone(),
+                    lib.clone().into(),
                     model,
                     Data::Profiles(Box::new(File::open(&path, None)?)),
                     None,
@@ -538,7 +809,7 @@ mod tests {
                 "{refs}"
             );
             assert_eq!(change.after.macros.len(), 3);
-            change.choices.0.insert("Copy".into(), "Saved".into());
+            change.choices.aliases.insert("Copy".into(), "Saved".into());
             let updated = change.refresh()?;
             let after = updated.after;
             assert_eq!(after.macros.len(), 2);
@@ -554,7 +825,10 @@ mod tests {
                 assert_eq!(layers[1]["KEY_A"].name.as_deref(), Some("Parent"));
             }
             let mut repeated = preview(&after)?;
-            repeated.choices.0.insert("Copy".into(), "Saved".into());
+            repeated
+                .choices
+                .aliases
+                .insert("Copy".into(), "Saved".into());
             assert_eq!(repeated.refresh()?.after, after);
         }
         Ok(())
@@ -580,19 +854,22 @@ mod tests {
         let mut change = Input::Macros(vec![path]).read(before.clone(), route(WIRED).model)?;
         assert_eq!(change.rows.len(), 1);
         assert_eq!(change.rows[0].incoming, "Copy");
-        change.choices.0.insert("Copy".into(), "Leaf".into());
+        change.choices.aliases.insert("Copy".into(), "Leaf".into());
         let mut change = change.refresh()?;
         let row = change.rows.iter().find(|r| r.incoming == "Caller").unwrap();
         assert_eq!(row.candidates.as_slice(), ["Existing"]);
-        change.choices.0.insert("Caller".into(), "Existing".into());
+        change
+            .choices
+            .aliases
+            .insert("Caller".into(), "Existing".into());
         let mut change = change.refresh()?;
         assert_eq!(change.after, before);
-        change.choices.0.remove("Copy");
+        change.choices.aliases.remove("Copy");
         let (mut change, error) = change.refresh_recoverable();
         assert!(error.is_some());
         assert_eq!(change.after, before);
         assert!(change.pending() && !change.can_save());
-        change.choices.0.remove("Caller");
+        change.choices.aliases.remove("Caller");
         let (change, error) = change.refresh_recoverable();
         assert!(error.is_none());
         assert!(!change.pending());
@@ -638,7 +915,7 @@ mod tests {
         assert_eq!(initial.folders.entries["Parent (2)"], ["Caller"]);
         assert_eq!(initial.folders.entries[literal], ["Literal"]);
         assert!(change.rows.iter().any(|r| r.incoming == literal));
-        change.choices.0.insert("Child".into(), "Leaf".into());
+        change.choices.aliases.insert("Child".into(), "Leaf".into());
         let mut change = change.refresh()?;
         assert_eq!(change.after.macros[3], seq(literal, vec![Delay(9)]));
         assert_eq!(change.after.macros[4].steps, [Macro(literal.into())]);
@@ -646,7 +923,10 @@ mod tests {
         assert_eq!(change.after.folders.delay_mode(literal), 3);
         assert_eq!(change.after.folders.created[literal], 3);
         assert_eq!(change.after.folders.paths.len(), 1);
-        change.choices.0.insert(literal.into(), "Saved".into());
+        change
+            .choices
+            .aliases
+            .insert(literal.into(), "Saved".into());
         let mut change = change.refresh()?;
         assert_eq!(change.after.macros.len(), 4);
         assert_eq!(change.after.macros[3].steps, [Macro("Saved".into())]);
@@ -654,8 +934,64 @@ mod tests {
         let mut repeated = read(&change.after)?;
         repeated.choices = change.choices.clone();
         assert_eq!(repeated.refresh()?.after, change.after);
-        change.choices.0.clear();
+        change.choices.aliases.clear();
         assert_eq!(change.refresh()?.after, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_a_child_never_takes_a_selected_literal_name_or_its_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("calls.json");
+        let literal = "Caller (2) (2)";
+        let before = Library {
+            macros: vec![
+                seq("Saved", vec![Delay(2)]),
+                seq("Caller (2)", vec![Macro("Saved".into())]),
+            ],
+            ..Default::default()
+        };
+        let mut source = Library {
+            macros: vec![
+                seq("Child", vec![Delay(2)]),
+                seq("Caller", vec![Macro("Child".into())]),
+                seq("Saved", vec![Delay(2)]),
+                seq("Caller (2)", vec![Macro("Saved".into())]),
+                seq(literal, vec![Delay(3)]),
+                seq("Parent", vec![Macro(literal.into())]),
+            ],
+            ..Default::default()
+        };
+        source.folders.attach(literal, &["Literal".into()]);
+        source.folders.set_delay_mode(literal, 3);
+        source.folders.attach("Caller", &["Original".into()]);
+        std::fs::write(&path, serde_json::to_vec(&source)?)?;
+        let links = BTreeSet::from(["Caller".to_owned()]);
+        let mut change = Change::read(
+            Destination {
+                library: before.clone(),
+                links: links.clone(),
+            },
+            route(WIRED).model,
+            Data::Macros(synapse::read_group(&[path])?),
+            None,
+        )?;
+        let added = &change.after.macros[before.macros.len()..];
+        change.selection.select(added, "Caller (3)", false);
+        change
+            .choices
+            .aliases
+            .insert("Child".into(), "Saved".into());
+        let mut change = change.refresh()?;
+        assert!(reuse::linkable(&change.after.macros).contains("Parent"));
+        assert_eq!(change.after.folders.entries["Caller (3)"], ["Original"]);
+        change.prepare_save(Some(&links))?;
+        assert_eq!(
+            &change.after.macros[before.macros.len()..],
+            &source.macros[4..]
+        );
+        assert_eq!(change.after.folders.entries[literal], ["Literal"]);
+        assert_eq!(change.after.folders.delay_mode(literal), 3);
         Ok(())
     }
 
@@ -680,7 +1016,7 @@ mod tests {
         let mut change = Input::Macros(vec![path]).read(before.clone(), route(WIRED).model)?;
         let initial = change.after.clone();
         assert_eq!(initial.macros[5].steps, [Macro("Parent (2)".into())]);
-        change.choices.0.insert("Child".into(), "Leaf".into());
+        change.choices.aliases.insert("Child".into(), "Leaf".into());
         let mut change = change.refresh()?;
         assert_eq!(change.after.macros[3].steps, [Macro("Parent".into())]);
         assert!(
@@ -689,10 +1025,13 @@ mod tests {
                 .iter()
                 .any(|r| r.incoming == "Caller" && r.candidates.as_slice() == ["Saved"])
         );
-        change.choices.0.insert("Caller".into(), "Saved".into());
+        change
+            .choices
+            .aliases
+            .insert("Caller".into(), "Saved".into());
         let mut change = change.refresh()?;
         assert_eq!(change.after, before);
-        change.choices.0.clear();
+        change.choices.aliases.clear();
         assert_eq!(change.refresh()?.after, initial);
         Ok(())
     }
@@ -717,14 +1056,35 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&incoming)?)?;
         let mut change = Input::Macros(vec![path]).read(Library::default(), route(WIRED).model)?;
         assert_eq!(change.after, incoming);
-        change.choices.0.insert("Alias".into(), "Zed".into());
+        change.choices.aliases.insert("Alias".into(), "Zed".into());
         let mut change = change.refresh()?;
         assert_eq!(
             change.after.folders,
             incoming.folders.subset(&incoming.macros[..1])
         );
-        change.choices.0.clear();
+        change.choices.aliases.clear();
         assert_eq!(change.refresh()?.after, incoming);
+        Ok(())
+    }
+
+    #[test]
+    fn save_rechecks_only_the_selected_macros_against_current_shortcuts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.json");
+        let drafts = [seq("Tap", vec![Delay(10)]), seq("Keep", vec![Delay(20)])];
+        std::fs::write(&path, serde_json::to_vec(&drafts)?)?;
+        let preview =
+            || Input::Macros(vec![path.clone()]).read(Library::default(), route(WIRED).model);
+        let links = BTreeSet::from(["Tap".to_owned()]);
+        for current in [None, Some(&links)] {
+            let error = preview()?.prepare_save(current).unwrap_err();
+            assert!(error.to_string().contains("desktop settings changed"));
+        }
+
+        let mut change = preview()?;
+        change.selection.select(&change.after.macros, "Tap", false);
+        change.prepare_save(Some(&links))?;
+        assert_eq!(change.after.macros, drafts[1..]);
         Ok(())
     }
 
@@ -745,13 +1105,13 @@ mod tests {
         change
             .selection
             .select(&change.after.macros, "Other", false);
-        change.choices.0.insert("Two".into(), "One".into());
+        change.choices.aliases.insert("Two".into(), "One".into());
         let mut change = change.refresh()?;
         assert!(change.selection.includes("One") && !change.selection.includes("Other"));
-        change.choices.0.clear();
+        change.choices.aliases.clear();
         let mut change = change.refresh()?;
         assert!(change.selection.includes("Two") && !change.selection.includes("One"));
-        change.choices.0.insert("Two".into(), "One".into());
+        change.choices.aliases.insert("Two".into(), "One".into());
         let mut change = change.refresh()?;
         assert!(change.can_save());
         change.apply_selection()?;
@@ -777,7 +1137,7 @@ mod tests {
             ..Default::default()
         };
         let Dialog::Working(read, Phase::Reading) =
-            Input::Macros(vec![path.clone()]).start(&before, route(WIRED).model)
+            Input::Macros(vec![path.clone()]).start(before.clone().into(), route(WIRED).model)
         else {
             panic!("expected an import worker")
         };

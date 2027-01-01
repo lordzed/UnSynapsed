@@ -81,10 +81,10 @@ impl Setting {
         Ok(s.tx)
     }
 
-    fn write(self, l: &mut Link, slot: u8, value: u8) -> Result<()> {
+    fn write(self, l: &mut Link, slot: u8, value: u8, record: impl FnOnce()) -> Result<()> {
         let tx = self.tx(l, slot)?;
         self.label(l.pid, value)?;
-        l.request(tx, 2, self.op(), 2, &[slot, value])?;
+        l.set_tracked(tx, (2, self.op()), &[slot, value], record)?;
         ensure!(
             self.read(l, slot)? == value,
             "{} did not match after saving",
@@ -102,13 +102,31 @@ pub fn fields(pid: u16) -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub struct Options(Vec<(Setting, String)>, actuation::Tuning);
+pub struct Options {
+    settings: Vec<(Setting, String)>,
+    switches: actuation::Tuning,
+    pub(super) skipped: Vec<String>,
+}
 pub fn project(p: &Product, profiles: &Profiles) -> Options {
     let Some(prefs) = profiles.preferences.get(&profiles.selected) else {
         return Options::default();
     };
-    Options(
-        SETTINGS
+    let mut switches = actuation::Tuning::get(prefs).cloned().unwrap_or_default();
+    let mut skipped = vec![];
+    if actuation::active_table_only(p.pid) {
+        let dual = actuation::priority::Feature::Dual;
+        if switches.priority.remove(&dual).is_some() {
+            skipped.push(dual.title().into());
+        }
+        if let Some(rows) = switches.gaming.combos.take() {
+            skipped.push(format!(
+                "Gaming Mode · {} custom combinations",
+                rows.iter().flatten().count()
+            ));
+        }
+    }
+    Options {
+        settings: SETTINGS
             .into_iter()
             .filter_map(|s| {
                 if s.choices(p.pid).is_empty() {
@@ -123,8 +141,9 @@ pub fn project(p: &Product, profiles: &Profiles) -> Options {
                 Some((s, choice.clone()))
             })
             .collect(),
-        actuation::Tuning::get(prefs).cloned().unwrap_or_default(),
-    )
+        switches,
+        skipped,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,7 +164,7 @@ pub struct Plan {
 impl Options {
     pub fn review(&self, l: &mut Link, slot: u8) -> Result<Plan> {
         let mut changes = vec![];
-        for (key, value) in &self.0 {
+        for (key, value) in &self.settings {
             let wanted = key
                 .choices(l.pid)
                 .iter()
@@ -167,7 +186,7 @@ impl Options {
             pid: l.pid,
             slot,
             changes,
-            switches: actuation::Plan::review(l, slot, &self.1)?,
+            switches: actuation::Plan::review(l, slot, &self.switches)?,
         })
     }
 }
@@ -211,8 +230,7 @@ impl Plan {
                     c.key.title().0
                 );
                 if c.wanted != c.prior {
-                    attempted.push(c);
-                    c.key.write(l, self.slot, c.wanted)?;
+                    c.key.write(l, self.slot, c.wanted, || attempted.push(c))?;
                 }
             }
             self.switches.commit(l, &mut guard)
@@ -227,16 +245,16 @@ impl Plan {
                     let now = c.key.read(l, self.slot)?;
                     if now != c.prior {
                         ensure!(now == c.wanted, "Changed externally");
-                        c.key.write(l, self.slot, c.prior)?;
+                        c.key.write(l, self.slot, c.prior, || {})?;
                     }
                     Ok(())
                 })();
                 if let Err(e) = undo {
-                    failed.push(format!("{} ({e:#})", c.key.title().1));
+                    failed.push(format!("Could not restore {}: {e:#}", c.key.title().1));
                 }
             }
             if !failed.is_empty() {
-                bail!("{err:#}. Could not restore {}", failed.join(", "));
+                return Err(err.context(failed.join("\n")));
             }
             return Err(err);
         }

@@ -1,17 +1,22 @@
 //! User-controlled desktop settings. No listeners or services outside the app.
 use super::*;
 use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
-use crate::ui::studio::Startup;
+use crate::ui::games::ImportedLink;
+use crate::ui::studio::{RoomEffects, Startup};
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
 mod lighting;
+mod migration;
 mod scene_options;
 mod timeline;
+mod workspace;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(crate) use workspace::ImportTarget;
+pub(in crate::ui) use workspace::{WorkspaceRepair, WorkspaceSave};
 
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
@@ -69,6 +74,18 @@ fn shortcut_model(id: usize) -> Option<u16> {
     }
 }
 
+fn unavailable_destination(id: usize) -> String {
+    let name = shortcut_model(id)
+        .and_then(|model| PRODUCTS.get(&model).map(|p| p.name))
+        .or_else(|| {
+            DESTINATIONS
+                .iter()
+                .find_map(|&(page, name)| (page as usize == id).then(|| tr(name)))
+        })
+        .unwrap_or(tr("Choose device"));
+    trf!("{0} · Unavailable", name)
+}
+
 const KEYS: [Key; 9] = [
     Key::Num1,
     Key::Num2,
@@ -91,6 +108,12 @@ const CMD: &str = if cfg!(target_os = "macos") {
 struct Preferences {
     // Compatible additions survive round trips through this version.
     schema_version: u32,
+    #[serde(skip_serializing_if = "crate::catalog::levels::outputs::automatic::Settings::empty")]
+    automatic_audio: crate::catalog::levels::outputs::automatic::Settings,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    gaming_fullscreen_exceptions: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    gaming_fullscreen_folders: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_api: Option<crate::local_api::Config>,
     #[serde(flatten)]
@@ -111,6 +134,10 @@ struct Preferences {
     system_audio: Option<crate::ui::audio_route::Preferences>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "tabs::Layout::is_empty")]
+    tab_layout: tabs::Layout,
+    #[serde(skip_serializing_if = "dashboard::Layout::is_empty")]
+    dashboard: dashboard::Layout,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +177,9 @@ struct Preferences {
     scenes: BTreeMap<String, Light>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     games: crate::games::Games,
+    // These drafts must never enter the process watcher before review.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    imported_games: Vec<ImportedLink>,
     pause_linked_inputs: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     global: Vec<shortcuts::Link>,
@@ -195,6 +225,9 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            automatic_audio: Default::default(),
+            gaming_fullscreen_exceptions: Default::default(),
+            gaming_fullscreen_folders: Default::default(),
             local_api: None,
             extensions: Default::default(),
             language: None,
@@ -208,6 +241,8 @@ impl Default for Preferences {
             game_lighting_rules: Default::default(),
             system_audio: None,
             closed_tabs: Default::default(),
+            tab_layout: Default::default(),
+            dashboard: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -231,6 +266,7 @@ impl Default for Preferences {
             mouse_settings: Default::default(),
             scenes: BTreeMap::new(),
             games: Default::default(),
+            imported_games: Default::default(),
             pause_linked_inputs: false,
             global: Vec::new(),
             mixer: MixerBank::default(),
@@ -256,12 +292,31 @@ impl App {
     }
 }
 impl Preferences {
+    fn macro_links(&self) -> std::collections::BTreeSet<String> {
+        self.global
+            .iter()
+            .filter_map(|link| link.macro_name())
+            .chain(self.stand.macro_names())
+            .map(str::to_owned)
+            .collect()
+    }
+
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
+        self.scene_saved_or_linked(name) || self.suggested_scene(name)
+    }
+
+    fn scene_saved_or_linked(&self, name: &str) -> bool {
         self.scenes.contains_key(name)
             || self.timelines.contains_key(name)
             || self.scene_linked(name)
+    }
+
+    fn suggested_scene(&self, name: &str) -> bool {
+        self.imported_games
+            .iter()
+            .any(|g| g.scenes.iter().any(|n| n == name))
     }
 
     fn scene_linked(&self, name: &str) -> bool {
@@ -275,6 +330,7 @@ impl Preferences {
     }
 
     fn read(path: &Path) -> Result<Self> {
+        workspace::recover(path)?;
         Self::decode(crate::storage::read_optional(path)?.as_deref())
     }
 
@@ -287,6 +343,14 @@ impl Preferences {
             value.schema_version == 1,
             "Unsupported desktop settings version {}. Your settings were left intact.",
             value.schema_version
+        );
+        value.dashboard.sanitize();
+        ensure!(
+            crate::foreground::gaming::valid_rules(
+                &value.gaming_fullscreen_exceptions,
+                &value.gaming_fullscreen_folders,
+            ),
+            "Invalid fullscreen Gaming Mode exceptions"
         );
         // Only canonical, persistent USB identities can revoke access.
         // Reject unreadable keys rather than silently managing that unit.
@@ -311,9 +375,7 @@ impl Preferences {
             "Unknown shortcut destination"
         );
         ensure!(
-            value.scenes.values().all(|l| (l.effect as usize) < FX.len()
-                && l.level <= 100
-                && (1..=3).contains(&l.speed)),
+            value.scenes.values().all(Light::valid_scene),
             "Invalid lighting scene"
         );
         ensure!(
@@ -326,7 +388,7 @@ impl Preferences {
             "Invalid lighting setting"
         );
         ensure!(
-            value.system_audio.is_none_or(|s| s.valid()),
+            value.system_audio.is_none_or(|s| s.valid()) && value.automatic_audio.valid(),
             "Invalid audio settings."
         );
         ensure!(
@@ -362,13 +424,17 @@ impl Preferences {
             "Invalid game selection"
         );
         ensure!(
+            ImportedLink::valid_all(&value.imported_games),
+            "Invalid game selection"
+        );
+        ensure!(
             value.color_swatches.len() <= timeline::MAX_SWATCHES,
             "Too many color swatches"
         );
         Ok(value)
     }
     fn save(&self, path: &Path, previous: &Self) -> Result<()> {
-        let _guard = crate::storage::lock(path)?;
+        let _guard = crate::storage::lock_workspace_file(path)?;
         let original = crate::storage::read_optional(path)?;
         ensure!(
             Self::decode(original.as_deref())? == *previous,
@@ -423,6 +489,9 @@ enum RoomTab {
 #[derive(Default)]
 pub(super) struct State {
     backup: backup::Panel,
+    fullscreen_folder_picker: crate::ui::file_browser::Browser,
+    migration: migration::Panel,
+    interrupted: bool,
     room_tab: RoomTab,
     quick_light: Light,
     quick_name: String,
@@ -647,17 +716,20 @@ enum TargetPage {
     Previous,
     Next,
     Page(usize),
+    Tab(tabs::Command),
 }
 
 fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
-    if !prefs.shortcuts
+    if !ui.is_enabled()
+        || !prefs.shortcuts
+        || keyboard::listening(ui.ctx())
         || Popup::is_any_open(ui.ctx())
         || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
     {
         return None;
     }
     ui.input_mut(|i| {
-        if !i.focused {
+        if edit_cancelled(i) {
             return None;
         }
         let (index, page) = i.events.iter().enumerate().find_map(|(index, e)| {
@@ -671,9 +743,30 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
             else {
                 return None;
             };
-            let action = if modifiers.matches_exact(Modifiers::COMMAND) {
-                let n = KEYS.iter().position(|k| k == key)?;
-                TargetPage::Page(prefs.pages[n])
+            let action = if *key == Key::Tab
+                && (modifiers.matches_exact(Modifiers::CTRL)
+                    || modifiers.matches_exact(Modifiers::CTRL | Modifiers::SHIFT))
+            {
+                TargetPage::Tab(tabs::Command::Select(!modifiers.shift))
+            } else if modifiers.matches_exact(Modifiers::COMMAND) {
+                match key {
+                    Key::W => TargetPage::Tab(tabs::Command::Close),
+                    Key::PageUp | Key::PageDown => {
+                        TargetPage::Tab(tabs::Command::Select(*key == Key::PageDown))
+                    }
+                    _ => {
+                        let n = KEYS.iter().position(|k| k == key)?;
+                        TargetPage::Page(prefs.pages[n])
+                    }
+                }
+            } else if modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
+                match key {
+                    Key::T => TargetPage::Tab(tabs::Command::Reopen),
+                    Key::PageUp | Key::PageDown => {
+                        TargetPage::Tab(tabs::Command::Move(*key == Key::PageDown))
+                    }
+                    _ => return None,
+                }
             } else if modifiers.matches_exact(Modifiers::ALT) {
                 match key {
                     Key::ArrowLeft => TargetPage::Previous,
@@ -709,7 +802,9 @@ impl App {
     }
 
     pub(in crate::ui) fn init_desktop(&mut self, startup: DesktopStartup) -> bool {
+        self.desk.prefs.interrupted = startup.0.as_ref().is_err_and(workspace::interrupted);
         self.desk.prefs.api_suspended = startup.0.is_err().then_some(ApiSuspension::Unavailable);
+        self.shortcuts.clear_room_shortcuts();
         // A failed read cannot prove whether the main library reserved a
         // shortcut or paused automatic mappings in a retained workspace.
         self.devices.desktop_unavailable = startup.0.is_err();
@@ -719,6 +814,13 @@ impl App {
                     self.set_lighting_management(data.manage_lighting);
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
+                    self.desk.tabs.layout.clone_from(&data.tab_layout);
+                    if !unsynapsed_engine::TEST_SUPPORT {
+                        crate::foreground::gaming::replace(
+                            &data.gaming_fullscreen_exceptions,
+                            &data.gaming_fullscreen_folders,
+                        );
+                    }
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -735,6 +837,7 @@ impl App {
                         data.startup_lighting.keys().map(|&t| (t, None)).collect();
                 }
                 self.studio.timelines_changed();
+                self.wifi.timelines_changed(&data.timelines);
                 self.desk.prefs.data = data;
                 true
             }
@@ -778,16 +881,27 @@ impl App {
         saved
     }
 
-    pub(in crate::ui) fn save_tab_visibility(
-        &mut self,
-        closed: std::collections::BTreeSet<String>,
-    ) -> bool {
+    pub(in crate::ui) fn save_tab_visibility(&mut self, tabs: tabs::Visibility) -> bool {
         let mut next = self.desk.prefs.data.clone();
-        next.closed_tabs = closed;
+        next.closed_tabs = tabs.closed;
+        next.tab_layout = tabs.layout;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
         saved
+    }
+
+    pub(super) fn dashboard_layout(&self) -> &dashboard::Layout {
+        &self.desk.prefs.data.dashboard
+    }
+
+    pub(super) fn save_dashboard_layout(&mut self, layout: dashboard::Layout) -> bool {
+        if self.devices.current.is_some() || self.devices.desktop_unavailable {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.dashboard = layout;
+        self.store_preserving_status(next)
     }
 
     pub(in crate::ui) fn save_device_lighting(
@@ -879,26 +993,25 @@ impl App {
     }
 
     pub(super) fn desktop_input(&mut self, ui: &Ui) {
-        if self.import_modal() || self.updates.modal() || self.desk.guide.is_some() {
+        if self.modal_input_blocked() || self.desk.guide.is_some() {
             return;
         }
         if self.page != Screen::Settings {
             self.desk.prefs.launch = None;
         }
-        if self.confirmation.is_some()
-            || self.profile_removal.is_some()
-            || self.recorder.is_some()
+        if self.editor.armed.is_some()
+            || self.editor.record_at.is_some()
             || self.editor.loading
             || self.desk.games_open
             || self.desk.more
             || self.desk.assignment
-            || self.desk.message.is_some()
         {
             return;
         }
         match navigation(ui, &self.desk.prefs.data) {
             Some(TargetPage::Previous) => self.jump(false),
             Some(TargetPage::Next) => self.jump(true),
+            Some(TargetPage::Tab(command)) => self.tab_command(command),
             Some(TargetPage::Page(id)) => match self.shortcut_page(id) {
                 Some(Screen::Product) => {
                     if let Some(pid) =
@@ -910,7 +1023,10 @@ impl App {
                     }
                 }
                 Some(page) => self.go(page),
-                None => self.go(Screen::Devices),
+                None => {
+                    self.msg = unavailable_destination(id);
+                    self.go(Screen::Devices);
+                }
             },
             None => (),
         }
@@ -928,6 +1044,10 @@ impl App {
     }
     pub(in crate::ui) fn notice_preferences(&self) -> notifications::Options {
         self.desk.prefs.data.desktop_notices
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_notice_preferences(&mut self, value: notifications::Options) {
+        self.desk.prefs.data.desktop_notices = value;
     }
     pub(in crate::ui) fn authorized_speakers(
         &self,
@@ -1018,6 +1138,43 @@ impl App {
     ) -> &BTreeMap<u16, crate::catalog::onboard::local::Automatic> {
         &self.desk.prefs.data.local_playback
     }
+    /// Legacy approvals followed the editor selection. Preserve that choice
+    /// before saving a different editor tab, including offline profile edits.
+    pub(in crate::ui) fn preserve_local_playback(
+        &mut self,
+        library: &Library,
+    ) -> anyhow::Result<()> {
+        let mut changed = None;
+        for (&pid, approval) in self.local_approvals() {
+            if approval.selection().is_none()
+                && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
+                && let Some(set) = self.library.products.get(&p.model)
+                && library
+                    .products
+                    .get(&p.model)
+                    .is_none_or(|s| s.selected != set.selected)
+            {
+                let prefs = changed.get_or_insert_with(|| self.desk.prefs.data.clone());
+                prefs
+                    .local_playback
+                    .get_mut(&pid)
+                    .unwrap()
+                    .select(&set.selected);
+            }
+        }
+        if let Some(prefs) = changed
+            && !self.store_preferences(prefs)
+        {
+            anyhow::bail!(
+                "{}",
+                self.desk
+                    .message
+                    .as_deref()
+                    .unwrap_or("Local playback stopped unexpectedly")
+            );
+        }
+        Ok(())
+    }
     pub(in crate::ui) fn save_local_approval(
         &mut self,
         pid: u16,
@@ -1087,6 +1244,26 @@ impl App {
             .copied()
             .unwrap_or_default()
     }
+    pub(in crate::ui) fn discard_room_options(&mut self, l: crate::wifi::Light) -> Result<()> {
+        let key = l.key();
+        let path = self.desk.prefs.path()?;
+        if self.desk.prefs.data.room.contains_key(&key) {
+            let mut next = self.desk.prefs.data.clone();
+            next.room.remove(&key);
+            next.save(&path, &self.desk.prefs.data)?;
+            self.install_preferences(next);
+        } else {
+            // A newer grant from a second instance must not survive re-adding
+            // the light, even when this window has no rules to remove.
+            let _guard = crate::storage::lock_workspace_file(&path)?;
+            let saved = Preferences::decode(crate::storage::read_optional(&path)?.as_deref())?;
+            ensure!(
+                !saved.room.contains_key(&key),
+                "Another instance changed these preferences. Reopen UnSynapsed first."
+            );
+        }
+        Ok(())
+    }
     pub(in crate::ui) fn save_room_options(
         &mut self,
         l: crate::wifi::Light,
@@ -1141,6 +1318,9 @@ impl App {
     pub(in crate::ui) fn global_links(&self) -> &[shortcuts::Link] {
         &self.desk.prefs.data.global
     }
+    pub(in crate::ui) fn import_macro_links(&self) -> std::collections::BTreeSet<String> {
+        self.desk.prefs.data.macro_links()
+    }
     // The editor saves on a later frame and the write can fail. Do not
     // let a new global action take the key that would return on restart.
     pub(in crate::ui) fn record_reservations(&self) -> [Option<crate::hotkeys::Chord>; 2] {
@@ -1148,6 +1328,30 @@ impl App {
             self.editor.record.shortcut,
             self.desk.prefs.data.record.shortcut,
         ]
+    }
+    /// Disarm exactly the reviewed camera shortcuts and reconnect settings
+    /// in one desktop save before clearing any camera values in the library.
+    pub(in crate::ui) fn clear_camera_links(
+        &mut self,
+        profile: &str,
+        links: &[shortcuts::Link],
+        reconnect: &std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, crate::catalog::Value>,
+        >,
+    ) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.global.retain(|link| !links.contains(link));
+        for (unit, fields) in reconnect {
+            if let Some(saved) = next
+                .device_restore
+                .get_mut(unit)
+                .and_then(|d| d.profiles.get_mut(profile))
+            {
+                saved.values.retain(|key, _| !fields.contains_key(key));
+            }
+        }
+        self.store_preferences(next)
     }
     pub(in crate::ui) fn save_global_links(&mut self, links: Vec<shortcuts::Link>) -> bool {
         if !self.check_recording_reservation(&links) {
@@ -1193,11 +1397,33 @@ impl App {
         }
         self.store_preferences(next)
     }
-    pub(in crate::ui) fn save_game_links(&mut self, mut games: crate::games::Games) -> bool {
+    pub(in crate::ui) fn imported_game_links(&self) -> &[ImportedLink] {
+        &self.desk.prefs.data.imported_games
+    }
+    pub(in crate::ui) fn dismiss_imported_link(&mut self, link: &ImportedLink) {
+        let mut next = self.desk.prefs.data.clone();
+        next.imported_games.retain(|l| l != link);
+        self.store_preferences(next);
+    }
+    pub(in crate::ui) fn save_game_links(&mut self, games: crate::games::Games) -> bool {
+        self.commit_game_links(games, None)
+    }
+    pub(in crate::ui) fn commit_game_links(
+        &mut self,
+        mut games: crate::games::Games,
+        consumed: Option<&ImportedLink>,
+    ) -> bool {
         for (id, game) in &mut games {
             game.retain_approval(self.game_links().get(id));
         }
         let mut next = self.desk.prefs.data.clone();
+        if let Some(link) = consumed {
+            let Some(index) = next.imported_games.iter().position(|l| l == link) else {
+                self.info("This suggestion changed. Open it again.");
+                return false;
+            };
+            next.imported_games.remove(index);
+        }
         next.games = games;
         let saved = self.store_preferences(next);
         if saved {
@@ -1292,31 +1518,7 @@ impl App {
             .and_then(|file| data.save(&file, &self.desk.prefs.data))
         {
             Ok(()) => {
-                let previous = &self.desk.prefs.data;
-                if data.timelines != previous.timelines {
-                    self.studio.timelines_changed();
-                }
-                // Importing, editing, deleting or renaming a scene is local.
-                // Never dispatch it as a side effect of that operation.
-                self.studio.startup.retain(|target, _| {
-                    previous
-                        .startup_lighting
-                        .get(target)
-                        .is_some_and(|approval| {
-                            data.startup_lighting.get(target) == Some(approval)
-                                && data.timelines.get(&approval.name)
-                                    == previous.timelines.get(&approval.name)
-                        })
-                });
-                let links_changed = previous.global != data.global;
-                if links_changed {
-                    self.shortcuts.links_changed(&previous.global, &data.global);
-                }
-                if links_changed || previous.stand != data.stand || previous.games != data.games {
-                    self.shortcuts.revoke_launches();
-                }
-                self.desk.hide_notices = data.hide_notices;
-                self.desk.prefs.data = data;
+                self.install_preferences(data);
                 self.msg = "Preferences saved locally.".into();
                 true
             }
@@ -1324,6 +1526,55 @@ impl App {
                 self.info(format!("Could not save preferences. {e:#}"));
                 false
             }
+        }
+    }
+    fn install_preferences(&mut self, data: Preferences) {
+        let previous = &self.desk.prefs.data;
+        if self.devices.current.is_none()
+            && !unsynapsed_engine::TEST_SUPPORT
+            && (data.gaming_fullscreen_exceptions != previous.gaming_fullscreen_exceptions
+                || data.gaming_fullscreen_folders != previous.gaming_fullscreen_folders)
+        {
+            crate::foreground::gaming::replace(
+                &data.gaming_fullscreen_exceptions,
+                &data.gaming_fullscreen_folders,
+            );
+        }
+        if data.timelines != previous.timelines {
+            self.shortcuts
+                .room_scenes_changed(&previous.timelines, &data.timelines);
+            self.studio.timelines_changed();
+            self.wifi.timelines_changed(&data.timelines);
+        }
+        // Importing, editing, deleting or renaming a scene is local.
+        // Never dispatch it as a side effect of that operation.
+        self.studio.startup.retain(|target, _| {
+            previous
+                .startup_lighting
+                .get(target)
+                .is_some_and(|approval| {
+                    data.startup_lighting.get(target) == Some(approval)
+                        && data.timelines.get(&approval.name)
+                            == previous.timelines.get(&approval.name)
+                })
+        });
+        let links_changed = previous.global != data.global;
+        if links_changed {
+            self.shortcuts.links_changed(&previous.global, &data.global);
+        }
+        let sources_changed = links_changed || previous.stand != data.stand;
+        if sources_changed || previous.games != data.games {
+            self.shortcuts.revoke_launches();
+        }
+        self.desk.hide_notices = data.hide_notices;
+        let approvals_changed = previous.active_profiles != data.active_profiles
+            || previous.local_playback != data.local_playback;
+        self.desk.prefs.data = data;
+        if sources_changed {
+            self.recheck_local_source();
+        }
+        if approvals_changed {
+            self.recheck_game_returns();
         }
     }
 
@@ -1472,14 +1723,13 @@ impl App {
                 let mut port = ui
                     .data_mut(|d| d.remove_temp::<u16>(draft))
                     .unwrap_or(config.port);
+                // A malformed environment port reads as zero. Opening Settings
+                // must not substitute a valid port and start a listener.
                 let edit = ui.add_sized(
                     [ui.available_width().max(1.), ui.spacing().interact_size.y],
-                    DragValue::new(&mut port)
-                        .range(1..=65535)
-                        // A malformed environment port is represented as zero.
-                        // Rendering Settings must never enable a different port.
-                        .clamp_existing_to_range(false)
-                        .update_while_editing(false),
+                    numeric_drag(&mut port, 1..=65535, |field| {
+                        field.update_while_editing(false)
+                    }),
                 );
                 if edit.dragged() {
                     ui.data_mut(|d| d.insert_temp(draft, port));
@@ -1569,17 +1819,174 @@ impl App {
         right: fn(&mut Self, &mut Ui),
     ) {
         self.settings_page(ui, 1180., |app, ui| {
-            if ui.available_width() >= 940. {
-                ui.spacing_mut().item_spacing.x = 12.;
-                ui.columns(2, |columns| {
-                    left(app, &mut columns[0]);
-                    right(app, &mut columns[1]);
-                });
-            } else {
-                left(app, ui);
-                right(app, ui);
-            }
+            let split = ui.available_width() >= 940.;
+            shared_card_columns(ui, 2, split, |ui, column| {
+                if column == 0 {
+                    left(app, ui);
+                } else {
+                    right(app, ui);
+                }
+            });
         });
+    }
+
+    pub(in crate::ui) fn fullscreen_exceptions(&self) -> &std::collections::BTreeSet<String> {
+        &self.desk.prefs.data.gaming_fullscreen_exceptions
+    }
+
+    pub(in crate::ui) fn save_fullscreen_exceptions(
+        &mut self,
+        names: std::collections::BTreeSet<String>,
+        folders: std::collections::BTreeSet<String>,
+    ) -> bool {
+        if self.devices.current.is_some()
+            || self.devices.desktop_unavailable
+            || !crate::foreground::gaming::valid_rules(&names, &folders)
+        {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.gaming_fullscreen_exceptions = names;
+        next.gaming_fullscreen_folders = folders;
+        self.store_preserving_status(next)
+    }
+
+    fn gaming_mode_settings(&mut self, ui: &mut Ui) {
+        if self.devices.current.is_some() || self.devices.desktop_unavailable {
+            return;
+        }
+        card(ui, |ui| {
+            heading(ui, tr("Gaming Mode"));
+            ui.label(tr("Fullscreen exceptions (all devices)"));
+            self.fullscreen_exception_controls(ui);
+        });
+    }
+
+    fn fullscreen_exception_controls(&mut self, ui: &mut Ui) {
+        use crate::foreground::gaming;
+        let mut saved = gaming::format_rules(
+            self.fullscreen_exceptions(),
+            &self.desk.prefs.data.gaming_fullscreen_folders,
+        );
+        let id = ui.id().with("gaming-fullscreen-list");
+        // Preserve unsaved edits between frames, but never overwrite an
+        // externally restored or otherwise changed set of preferences.
+        let mut draft = ui
+            .data(|d| d.get_temp::<(String, String)>(id))
+            .filter(|(base, _)| base == &saved)
+            .map_or_else(|| saved.clone(), |(_, draft)| draft);
+        caption(
+            ui,
+            tr(
+                "Enter one application name or folder per line. Use * in application names or after a folder path.",
+            ),
+        );
+        #[cfg(target_os = "linux")]
+        if !crate::foreground::LINUX_SESSION.wayland {
+            caption(
+                ui,
+                tr("Use the window class (WM_CLASS) for application names on X11."),
+            );
+        }
+        ScrollArea::vertical()
+            .id_salt("fullscreen-list")
+            .max_height(180.)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut draft)
+                        .font(TextStyle::Monospace)
+                        .desired_rows(10)
+                        .desired_width(ui.available_width())
+                        .hint_text(tr("Enter text to paste")),
+                );
+            });
+        self.fullscreen_folder_picker(ui, &mut draft);
+
+        let parsed = gaming::parse_lines(&draft);
+        if let Ok((names, folders)) = &parsed {
+            caption(
+                ui,
+                trf!(
+                    "Exceptions: {0}/{1}",
+                    names.len() + folders.len(),
+                    gaming::MAX_EXCEPTIONS
+                ),
+            );
+        }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), ui.spacing().interact_size.y.max(32.)),
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                if primary(ui, tr("Save changes"), draft != saved && parsed.is_ok())
+                    && let Ok((names, folders)) = parsed.as_ref()
+                    && self.save_fullscreen_exceptions(names.clone(), folders.clone())
+                {
+                    saved = gaming::format_rules(names, folders);
+                    draft.clone_from(&saved);
+                }
+                if ui
+                    .add_enabled(draft != saved, Button::new(tr("Discard changes")))
+                    .clicked()
+                {
+                    draft.clone_from(&saved);
+                }
+            },
+        );
+        if let Err(line) = parsed {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                trf!("Invalid exception or too many entries on line {0}.", line),
+            );
+        }
+        ui.data_mut(|d| d.insert_temp(id, (saved, draft)));
+    }
+
+    fn fullscreen_folder_picker(&mut self, ui: &mut Ui, draft: &mut String) {
+        use crate::ui::file_browser::{Browser, Kind};
+        let picker = &mut self.desk.prefs.fullscreen_folder_picker;
+        let button = if picker.kind().is_some() {
+            command(ui, tr("Cancel"))
+        } else {
+            command(ui, tr("Add folder")).on_hover_text(tr("Includes subfolders."))
+        };
+        if button.clicked() {
+            picker.toggle(Kind::ApplicationFolder, None);
+        }
+        if let Some(path) = picker.show(ui) {
+            if let Some(folder) = crate::foreground::gaming::folder_entry(&path) {
+                if !draft.is_empty() && !draft.ends_with('\n') {
+                    draft.push('\n');
+                }
+                draft.push_str(&crate::foreground::gaming::format_rules(
+                    &Default::default(),
+                    &std::collections::BTreeSet::from([folder]),
+                ));
+            } else {
+                *picker = Browser::Error(
+                    Kind::ApplicationFolder,
+                    "The selected path contains unsupported characters.".into(),
+                );
+            }
+        }
+    }
+
+    pub(in crate::ui) fn automatic_audio_settings(
+        &self,
+    ) -> &crate::catalog::levels::outputs::automatic::Settings {
+        &self.desk.prefs.data.automatic_audio
+    }
+
+    pub(in crate::ui) fn save_automatic_audio(
+        &mut self,
+        settings: crate::catalog::levels::outputs::automatic::Settings,
+    ) -> bool {
+        if !settings.valid() || self.devices.current.is_some() {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.automatic_audio = settings;
+        self.store_preserving_status(next)
     }
 
     pub(in crate::ui) fn preferences(&mut self, ui: &mut Ui) {
@@ -1587,7 +1994,16 @@ impl App {
     }
 
     pub(in crate::ui) fn device_preferences(&mut self, ui: &mut Ui) {
-        self.settings_columns(ui, Self::device_application_settings, Self::firmware_card);
+        self.settings_columns(
+            ui,
+            Self::device_application_settings,
+            Self::device_firmware_settings,
+        );
+    }
+
+    fn device_firmware_settings(&mut self, ui: &mut Ui) {
+        self.firmware_card(ui);
+        self.gaming_mode_settings(ui);
     }
 
     pub(in crate::ui) fn about_preferences(&mut self, ui: &mut Ui) {
@@ -1606,11 +2022,23 @@ impl App {
     }
 
     pub(in crate::ui) fn audio_preferences(&mut self, ui: &mut Ui) {
-        self.settings_columns(
-            ui,
-            Self::audio_source_settings,
-            Self::audio_processing_settings,
-        );
+        self.settings_page(ui, 1180., |app, ui| {
+            let split = ui.available_width() >= 940.;
+            shared_card_columns(ui, 2, split, |ui, column| {
+                if column == 0 {
+                    app.automatic_audio_card(ui);
+                    #[cfg(windows)]
+                    app.audio_app_settings(ui);
+                    #[cfg(windows)]
+                    app.audio_input_channels(ui);
+                    #[cfg(target_os = "linux")]
+                    app.audio_app_settings(ui);
+                } else {
+                    app.audio_source_settings(ui);
+                    app.audio_processing_settings(ui);
+                }
+            });
+        });
     }
 
     pub(in crate::ui) fn sound_settings(&self) -> crate::ui::audio_route::Preferences {
@@ -1694,6 +2122,7 @@ impl App {
                     "Open the app again or choose Show Window in the tray. If the tray is unavailable the window stays open.",
                 ),
             );
+            self.quit_button(ui);
         });
         card(left, |ui| {
             heading(ui, tr("Notifications"));
@@ -1732,13 +2161,23 @@ impl App {
                 next.desktop_notices = options;
                 self.store_preferences(next);
             }
+            if self.devices.current.is_some() || !self.devices.cards.is_empty() {
+                caption(
+                    ui,
+                    tr(
+                        "Each numbered device uses its own notification settings, even when another editor is open.",
+                    ),
+                );
+            }
             caption(
                 ui,
                 tr("Progress indicators and hardware confirmations always appear."),
             );
         });
         #[cfg(windows)]
-        self.display_settings(left);
+        {
+            self.display_settings(left);
+        }
     }
 
     fn update_settings(&mut self, ui: &mut Ui) {
@@ -1804,8 +2243,14 @@ impl App {
                 if ui.add(Raised(Button::new(tr("Chroma Studio")).min_size(vec2(ui.available_width(), 28.)), false)).clicked() {
                     self.go(Screen::GamerRoom);
                 }
+                if self.can_reopen() && command(ui,tr("Reopen last closed tab")).clicked() {
+                    self.tab_command(tabs::Command::Reopen);
+                }
                 if !self.desk.tabs.closed.is_empty() && ui.add(Raised(Button::new(tr("Restore closed tabs")).min_size(vec2(ui.available_width(), 28.)), false)).clicked() {
                     self.desk.tabs.restore_all();
+                }
+                if self.desk.tabs.custom_order() && command(ui,tr("Reset tab order")).clicked() {
+                    self.desk.tabs.reset_order();
                 }
             });
             if self.has_profile_target(Target::Mouse)
@@ -1895,7 +2340,8 @@ impl App {
                 && enabled
                 && let Some(feed) = self.worker.chroma.get().cloned()
             {
-                self.game_lights.applications(ui, &feed);
+                let clients = self.game_lights.applications(ui, &feed);
+                self.game_reactive(ui, &feed, &clients);
             }
         });
         if let Some(url) = guide {
@@ -1913,7 +2359,9 @@ impl App {
     }
 
     fn lighting_integration_settings(&mut self, ui: &mut Ui) {
+        self.meter_card(ui);
         self.chroma_lighting_settings(ui);
+        self.bridge_card(ui);
         self.startup_lighting_page(ui);
         #[cfg(windows)]
         if crate::catalog::dynamic_lighting::supported() {
@@ -2053,6 +2501,7 @@ impl App {
                 }
             });
         });
+        self.migration_settings(right);
         self.backup_settings(right);
         self.local_storage_settings(right);
     }
@@ -2082,7 +2531,29 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "These keys work in the focused window outside text fields, menus and recordings. Alt + Left and Alt + Right move through page history.",
+                    "In the active window, navigation shortcuts pause while a control has focus, a menu or dialog is open, or you are recording.",
+                ),
+            );
+            caption(
+                ui,
+                tr(
+                    "Alt + Left and Alt + Right move through page history, including numbered devices.",
+                ),
+            );
+            caption(
+                ui,
+                trf!(
+                    "{0}+W closes the tab. {1}+Shift+T reopens the last available tab.",
+                    CMD,
+                    CMD
+                ),
+            );
+            caption(
+                ui,
+                trf!(
+                    "Use {0}+Page Up or {1}+Page Down to switch tabs. Add Shift to move the tab. Ctrl+Tab and Ctrl+Shift+Tab also switch tabs.",
+                    CMD,
+                    CMD
                 ),
             );
             for (n, page) in next.pages.iter_mut().enumerate() {
@@ -2094,12 +2565,10 @@ impl App {
                     ComboBox::from_id_salt(("navigation", n))
                         .width((ui.available_width() - 2. * ui.spacing().button_padding.x).max(1.))
                         .truncate()
-                        .selected_text(
-                            destinations
-                                .iter()
-                                .find(|(id, _)| id == page)
-                                .map_or(tr("Choose device"), |(_, name)| *name),
-                        )
+                        .selected_text(destinations.iter().find(|(id, _)| id == page).map_or_else(
+                            || unavailable_destination(*page),
+                            |(_, name)| (*name).to_owned(),
+                        ))
                         .show_ui(ui, |ui| {
                             for &(id, name) in &destinations {
                                 ui.selectable_value(page, id, name);
@@ -2209,7 +2678,7 @@ impl App {
                         Screen::SyncLighting => self.sync_lighting(ui),
                         _ => {
                             self.scene_stop_controls(ui);
-                            self.studio.panel_status(ui);
+                            self.panel_status(ui);
                             if self.room_tab() == RoomTab::Ambient {
                                 self.room_ambient(ui);
                             } else {
@@ -2248,7 +2717,7 @@ impl App {
                                 .device_symbol(ui, p.family, bounds.center(), 30.);
                         }
                     }
-                    if command(ui, format!("{} · {}", light.name(), light.suffix())).clicked() {
+                    if command(ui, self.wifi.lights.title(light)).clicked() {
                         self.open_light(ui.ctx(), light);
                     }
                 });
@@ -2320,7 +2789,7 @@ impl App {
 
     pub(super) fn lighting_scenes(&mut self, ui: &mut Ui) {
         self.scene_stop_controls(ui);
-        self.studio.panel_status(ui);
+        self.panel_status(ui);
         self.room_scene_editor(ui);
     }
 
@@ -2344,7 +2813,7 @@ impl App {
                 }
             });
             let l = &mut state.light;
-            room_effect_controls(ui, l, [true; FX.len()]);
+            room_effect_controls(ui, l, RoomEffects::OFFLINE);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -2476,6 +2945,13 @@ impl App {
                 );
             });
             ui.horizontal_wrapped(|ui| {
+                if !self.desk.prefs.light.playback.is_default() {
+                    caption(ui, tr("Custom playback settings are only available in Chroma Studio. Reset them before staging this scene."));
+                    if small(ui, tr("Reset")).clicked() {
+                        self.desk.prefs.light.playback = Default::default();
+                    }
+                    return;
+                }
                 for (label, mouse, dock) in [
                     (tr("Stage mouse"), true, false),
                     (tr("Stage dock"), false, true),
@@ -2550,7 +3026,7 @@ impl App {
     pub(super) fn startup_lighting_page(&mut self, ui: &mut Ui) {
         self.reveal_card(ui, Screen::StartupLighting);
         // Settings already has per-connection stop controls in its Devices card.
-        self.studio.panel_status(ui);
+        self.panel_status(ui);
         if self
             .desk
             .prefs
@@ -2596,7 +3072,8 @@ impl App {
 
 // A single local editor for both preset drafts. Only explicit playback or
 // saving a named scene changes anything outside these UI fields.
-fn room_effect_controls(ui: &mut Ui, l: &mut Light, available: [bool; FX.len()]) {
+fn room_effect_controls(ui: &mut Ui, l: &mut Light, caps: RoomEffects) {
+    let available = caps.available;
     ui.horizontal_wrapped(|ui| {
         for (i, name) in FX.iter().enumerate() {
             if i == 10 && !crate::meter::AVAILABLE {
@@ -2608,57 +3085,136 @@ fn room_effect_controls(ui: &mut Ui, l: &mut Light, available: [bool; FX.len()])
                     Button::selectable(l.effect == i as u8, tr(name)),
                 )
                 .on_disabled_hover_text(tr("No compatible lighting zones"));
-            if response.clicked() && available[i] {
+            if response.clicked() && available[i] && l.effect != i as u8 {
+                l.playback = Default::default();
                 l.effect = i as u8;
                 l.random = false;
             }
         }
     });
     ui.add_space(8.);
-    ui.horizontal_wrapped(|ui| {
-        if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
+    if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr("Color"));
             ui.color_edit_button_srgb(&mut l.rgb);
             if matches!(l.effect, 6 | 9 | 10) {
                 ui.label(tr("Second color"));
                 ui.color_edit_button_srgb(&mut l.alt);
             }
+        });
+    }
+    if l.effect != 0 {
+        ui.add(numeric_slider(&mut l.level, 0..=100, |field| {
+            field.suffix("%").text(tr("Brightness"))
+        }));
+    }
+    if matches!(l.effect, 4 | 5) {
+        ui.add(numeric_slider(&mut l.speed, 1..=3, |field| {
+            field.text(tr("Speed"))
+        }));
+    }
+    if l.effect == 4 {
+        ui.checkbox(&mut l.reverse, tr("Reverse direction"));
+    }
+    if crate::studio::Playback::available(l.effect)
+        && (l.effect != 3 || caps.adjustable_spectrum || !l.playback.is_default())
+    {
+        studio_playback_controls(ui, l);
+    }
+}
+
+fn studio_playback_controls(ui: &mut Ui, light: &mut Light) {
+    let playback = &mut light.playback;
+    if light.effect == 10 {
+        caption(ui, tr("Choose a playback output in Settings > Lighting."));
+        let mut gain = playback.audio_gain();
+        if ui
+            .add(numeric_slider(
+                &mut gain,
+                1..=crate::studio::MAX_AUDIO_GAIN,
+                |field| field.suffix("%").text(tr("Sensitivity")),
+            ))
+            .changed()
+        {
+            playback.set_audio_gain(gain);
         }
-        if l.effect != 0 {
-            ui.add(
-                Slider::new(&mut l.level, 0..=100)
-                    .suffix("%")
-                    .text(tr("Brightness")),
-            );
-        }
-        if matches!(l.effect, 4 | 5) {
-            ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
-        }
-        if l.effect == 4 {
-            ui.checkbox(&mut l.reverse, tr("Reverse direction"));
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Speed"));
+            for (speed, label) in [(0, "Default"), (3, "Slow"), (2, "Medium"), (1, "Fast")] {
+                ui.selectable_value(&mut playback.speed, speed, tr(label));
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("Frame rate"));
+        for fps in crate::studio::Playback::RATES {
+            let label = if fps == 0 {
+                tr("Auto").to_string()
+            } else {
+                fps.to_string()
+            };
+            let button = ui.selectable_value(&mut playback.fps, fps, label);
+            if fps != 0 {
+                button.on_hover_text(trf!("Up to {0} fps", fps));
+            }
         }
     });
+    if !playback.is_default()
+        && card_action_row(
+            ui,
+            Some(tr("Live effect · app must stay open")),
+            &[tr("Reset")],
+        )
+        .is_some()
+    {
+        *playback = Default::default();
+    }
 }
 
 #[cfg(windows)]
+const WINDOWS_SETTINGS_ONLY: &str = "UnSynapsed cannot verify who controls these lights. If Windows lists this device, use its Dynamic Lighting settings.";
+
+#[cfg(windows)]
 impl App {
+    pub(in crate::ui) fn windows_settings_only(&self, pid: u16) -> bool {
+        crate::catalog::dynamic_lighting::settings_only(pid).is_some()
+            && self.hardware.connected.contains(&pid)
+            && !self.hardware.radios.contains_key(&pid)
+            && (unsynapsed_engine::TEST_SUPPORT || crate::catalog::dynamic_lighting::supported())
+    }
+
     fn lighting_owner_settings(&mut self, ui: &mut Ui) {
+        use crate::catalog::dynamic_lighting::{self, SettingsConnection};
+        let mut devices: BTreeMap<_, _> = self
+            .hardware
+            .owners
+            .iter()
+            .filter(|&(&pid, _)| dynamic_lighting::settings_only(pid).is_none())
+            .map(|(&pid, &owner)| (pid, Some(owner)))
+            .collect();
+        for &pid in &self.hardware.connected {
+            if self.windows_settings_only(pid) {
+                devices.insert(pid, None);
+            }
+        }
+        let can_choose = devices.values().any(Option::is_some);
         ui.label(tr("Windows Dynamic Lighting"));
-        if self.hardware.owners.is_empty() {
+        if devices.is_empty() {
             caption(
                 ui,
                 tr(
                     "Windows can control compatible USB lights. Connect a device with Dynamic Lighting support to switch controllers here.",
                 ),
             );
-        } else if self.hardware.lighting_disabled {
+        } else if self.hardware.lighting_disabled && can_choose {
             caption(
                 ui,
                 tr(
                     "This operation includes lighting. Enable Manage device lighting in Settings → Lighting first.",
                 ),
             );
-        } else {
+        } else if can_choose {
             caption(
                 ui,
                 tr(
@@ -2666,7 +3222,7 @@ impl App {
                 ),
             );
         }
-        for (pid, mode) in self.hardware.owners.clone() {
+        for (pid, mode) in devices {
             let Some(product) = crate::catalog::PRODUCTS.get(&pid) else {
                 continue;
             };
@@ -2674,11 +3230,15 @@ impl App {
                 (
                     pid,
                     self.hardware.arrival(pid),
-                    mode == crate::catalog::dynamic_lighting::Owner::Windows,
+                    mode == Some(dynamic_lighting::Owner::Windows),
                 ),
                 |ui| {
                     ui.add_space(9.);
-                    let connection = if product.variant == "Receiver" || product.mouse_receiver() {
+                    let connection = if product.variant == "Receiver"
+                        || product.mouse_receiver()
+                        || dynamic_lighting::settings_only(pid)
+                            == Some(SettingsConnection::Receiver)
+                    {
                         tr("Receiver")
                     } else {
                         "USB"
@@ -2694,7 +3254,11 @@ impl App {
                                 .wrap(),
                         );
                     });
-                    self.lighting_owner_control(ui, pid, mode);
+                    if let Some(mode) = mode {
+                        self.lighting_owner_control(ui, pid, mode);
+                    } else {
+                        caption(ui, tr(WINDOWS_SETTINGS_ONLY));
+                    }
                 },
             );
         }
@@ -2752,10 +3316,19 @@ impl App {
         inset: i8,
     ) -> bool {
         use crate::catalog::dynamic_lighting::Owner;
+        if self.windows_settings_only(pid) {
+            ui.add_space(18.);
+            card_frame(ui, inset, |ui| {
+                heading(ui, tr("Windows Dynamic Lighting"));
+                caption(ui, tr(WINDOWS_SETTINGS_ONLY));
+                self.lighting_owner_links(ui);
+            });
+            return false;
+        }
         let Some(&mode) = self.hardware.owners.get(&pid) else {
             return false;
         };
-        ui.add_space(18.);
+        ui.add_space(CARD_GAP);
         card_frame(ui, inset, |ui| {
             heading(ui, tr("Windows Dynamic Lighting"));
             if mode == Owner::App {
@@ -2809,6 +3382,35 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_one_light_clears_only_its_saved_rules_across_restart() {
+        use crate::wifi::room::{Options, testing::fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let first = fixture(0x30d, 5).0.light;
+        let other = fixture(0x30d, 6).0.light;
+        let rules = Options {
+            display: true,
+            shutdown: true,
+            idle: true,
+            minutes: 3,
+            ..Default::default()
+        };
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        let mut stale = App::workspace(&Context::default());
+        stale.test_desktop(&dir);
+        for light in [first, other] {
+            assert!(app.save_room_options(light, rules));
+        }
+        assert!(stale.discard_room_options(first).is_err());
+        app.discard_room_options(first).unwrap();
+        assert_eq!(app.room_options(first), Options::default());
+        let mut reopened = App::workspace(&Context::default());
+        reopened.test_desktop(&dir);
+        assert_eq!(reopened.room_options(first), Options::default());
+        assert_eq!(reopened.room_options(other), rules);
+    }
 
     #[test]
     fn device_lighting_preferences_survive_restart_without_changing_global_ownership() {
@@ -3078,6 +3680,75 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn dynamic_lighting_settings_only_rows_link_to_windows_without_a_switch() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let previous = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for (pid, receiver) in [
+                (0x056b, false),
+                (0x056c, true),
+                (0x0574, true),
+                (0x0587, false),
+                (0x0588, true),
+            ] {
+                app.hardware.connected = vec![pid, 0x0589];
+                assert!(app.windows_settings_only(pid));
+                assert!(!app.windows_settings_only(0x0589));
+                for product in [false, true] {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 600.))),
+                        ..Default::default()
+                    };
+                    let frame = offscreen_frame(&ctx, input, |ui| {
+                        if product {
+                            assert!(!app.device_lighting_owner(ui, pid, 12));
+                        } else {
+                            app.lighting_owner_settings(ui);
+                        }
+                    });
+                    let mut labels = Vec::new();
+                    for shape in &frame.shapes {
+                        if let Shape::Text(t) = &shape.shape {
+                            assert!(
+                                shape
+                                    .clip_rect
+                                    .expand(1.)
+                                    .contains_rect(t.visual_bounding_rect()),
+                                "{language:?} {}",
+                                t.galley.text()
+                            );
+                            labels.push(t.galley.text());
+                        }
+                    }
+                    assert!(labels.contains(&tr(WINDOWS_SETTINGS_ONLY)));
+                    assert!(labels.contains(&tr("Windows Dynamic Lighting settings")));
+                    assert!(!labels.contains(&tr("Dynamic Lighting")));
+                    assert!(!labels.contains(&"UnSynapsed"));
+                    if !product {
+                        let name = crate::catalog::PRODUCTS[&pid].name;
+                        let connection = if receiver { tr("Receiver") } else { "USB" };
+                        assert!(
+                            labels.contains(
+                                &format!("{name} · {connection} · 1532:{pid:04X}").as_str()
+                            )
+                        );
+                        assert!(labels.iter().all(|text| !text.contains("1532:0589")));
+                    }
+                }
+                assert!(app.pending.is_none());
+            }
+        }
+        previous.activate();
+        app.hardware.radios.insert(0x0588, DOCK);
+        assert!(!app.windows_settings_only(0x0588));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn dynamic_lighting_shows_each_direct_connection_and_never_offers_a_blind_switch() {
         use crate::catalog::{dynamic_lighting::Owner, units::Unit};
         let ctx = Context::default();
@@ -3304,7 +3975,9 @@ mod tests {
             }),
             ..Game::new_link()
         };
-        let config = Config::linked(p, &set, &macros, Default::default())?;
+        let mut config = Config::linked(p, &set, &macros, Default::default())?;
+        let unit = crate::catalog::units::Unit::new(p.pid, b"keyboard", 1);
+        config.bind_input(p.pid, unit, None)?;
         game.local_approval = Some(config.approval(&game)?);
         let prefs = Preferences {
             games: BTreeMap::from([("demo.exe".into(), game)]),
@@ -3317,6 +3990,7 @@ mod tests {
         app.library.products.insert(p.model, set);
         app.library.macros = macros;
         app.hardware.discovered(Ok(vec![p.pid]));
+        app.hardware.arrivals.insert(p.pid, unit);
         app.games.focus = Some(program);
         let restart = |app: &mut App| -> Result<bool> {
             app.game_keys = Default::default();
@@ -3441,16 +4115,22 @@ mod tests {
         let frame = crate::ui::offscreen_frame(
             &ctx,
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 890.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1600.))),
                 ..Default::default()
             },
             |ui| app.audio_preferences(ui),
         );
-        for label in ["SYSTEM AUDIO", "INPUT CHANNELS", "Refresh devices"] {
+        for label in ["SYSTEM AUDIO", "Refresh devices"] {
             assert_eq!(text_rects(&frame, label).len(), 1, "{label}");
         }
+        // The default source shows the eight base channels.
+        assert_eq!(
+            text_rects(&frame, "INPUT CHANNELS").len(),
+            1,
+            "INPUT CHANNELS"
+        );
         // Every input has a meter. Directional speakers also have a handle.
-        for label in crate::catalog::levels::surround::system::CHANNELS {
+        for &label in &crate::catalog::levels::surround::system::CHANNELS[..8] {
             let expected = if label == "LFE" { 1 } else { 2 };
             assert_eq!(text_rects(&frame, label).len(), expected, "{label}");
         }
@@ -3500,6 +4180,128 @@ mod tests {
     }
 
     #[test]
+    fn audio_meter_gain_round_trips_with_a_readable_legacy_fallback() -> Result<()> {
+        let mut prefs = Preferences::default();
+        let mut preset = Light {
+            effect: 10,
+            ..Default::default()
+        };
+        preset.playback.set_audio_gain(800);
+        prefs.scenes.insert("Quiet".into(), preset);
+        let mut timeline = crate::studio::Timeline::default();
+        timeline.layers[0].change(crate::studio::Kind::Audio);
+        timeline.layers[0].motion.set_audio_gain(475);
+        prefs.timelines.insert("Meter".into(), timeline);
+        let bytes = serde_json::to_vec(&prefs.portable_preferences()?)?;
+        let restored = Preferences::decode(Some(&bytes))?;
+        assert_eq!(restored.scenes, prefs.scenes);
+        assert_eq!(restored.timelines, prefs.timelines);
+
+        // The previous reader ignores the new field and validates both percentages.
+        let mut old: serde_json::Value = serde_json::from_slice(&bytes)?;
+        old["scenes"]["Quiet"]["playback"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_gain");
+        old["timelines"]["Meter"]["layers"][0]["motion"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_gain");
+        let fallback = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert_eq!(fallback.scenes["Quiet"].playback.audio_gain(), 200);
+        assert_eq!(
+            fallback.timelines["Meter"].layers[0].motion.audio_gain(),
+            200
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn room_effect_controls_fit_in_each_language() {
+        let ctx = Context::default();
+        configure(&ctx);
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for effect in 0..FX.len() as u8 {
+                let scale = [1., 1.25, 1.5, 1.75, 2.][effect as usize % 5];
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 720.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut light = Light {
+                    effect,
+                    ..Default::default()
+                };
+                if crate::studio::Playback::available(effect) {
+                    light.playback.fps = 20;
+                }
+                if effect == 10 {
+                    light.playback.set_audio_gain(crate::studio::MAX_AUDIO_GAIN);
+                }
+                let frame = offscreen_frame(&ctx, input, |ui| {
+                    room_effect_controls(ui, &mut light, RoomEffects::OFFLINE);
+                    assert!(
+                        ui.min_rect().right() <= 421.,
+                        "{language:?} {effect}: {:?}",
+                        ui.min_rect()
+                    );
+                });
+                let check = |label| {
+                    assert_eq!(
+                        text_rects(&frame, tr(label)).len(),
+                        1,
+                        "{language:?} {effect}: {label}"
+                    );
+                };
+                if effect != 0 {
+                    check("Brightness");
+                }
+                if effect == 10 {
+                    check("800");
+                    assert_eq!(text_rects(&frame, "%").len(), 2);
+                    assert_eq!(light.playback.audio_gain(), crate::studio::MAX_AUDIO_GAIN);
+                }
+                if crate::studio::Playback::available(effect) {
+                    for label in [
+                        "Frame rate",
+                        "Auto",
+                        "20",
+                        "Reset",
+                        "Live effect · app must stay open",
+                        if effect == 10 { "Sensitivity" } else { "Speed" },
+                    ] {
+                        check(label);
+                    }
+                }
+                for shape in &frame.shapes {
+                    if let Shape::Text(text) = &shape.shape
+                        && !text.galley.text().is_empty()
+                    {
+                        assert!(
+                            !text.galley.elided
+                                && shape
+                                    .clip_rect
+                                    .expand(1.)
+                                    .contains_rect(text.visual_bounding_rect()),
+                            "{language:?} {effect}: {:?} {:?} {:?}",
+                            text.galley.text(),
+                            text.visual_bounding_rect(),
+                            shape.clip_rect
+                        );
+                    }
+                }
+            }
+        }
+        Language::English.activate();
+    }
+
+    #[test]
     fn quick_effects_keeps_scene_staging_separate_from_live_playback() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -3528,6 +4330,29 @@ mod tests {
         click(&mut app, "Quick Effects");
         let applied = frame(&mut app, vec![]);
         assert_eq!(text_rects(&applied, "APPLY EFFECTS").len(), 1);
+        click(&mut app, "Spectrum");
+        click(&mut app, "Slow");
+        click(&mut app, "20");
+        assert_eq!(app.desk.prefs.quick_light.playback.speed, 3);
+        assert_eq!(app.desk.prefs.quick_light.playback.fps, 20);
+        click(&mut app, "Fire");
+        assert!(app.desk.prefs.quick_light.playback.is_default());
+        click(&mut app, "Fast");
+        assert_eq!(app.desk.prefs.quick_light.playback.speed, 1);
+        if crate::meter::AVAILABLE {
+            click(&mut app, "Audio Meter");
+            let meter = frame(&mut app, vec![]);
+            assert!(!text_rects(&meter, "Sensitivity").is_empty());
+            assert!(text_rects(&meter, "Speed").is_empty());
+            assert!(app.desk.prefs.quick_light.playback.is_default());
+        }
+        click(&mut app, "Dual breathing");
+        click(&mut app, "15");
+        assert_eq!(app.desk.prefs.quick_light.playback.fps, 15);
+        click(&mut app, "Reset");
+        assert!(app.desk.prefs.quick_light.playback.is_default());
+        click(&mut app, "Spectrum");
+        assert!(app.desk.prefs.light.playback.is_default());
         assert!(text_rects(&applied, "Sync lighting").is_empty());
         click(&mut app, "Lighting scenes");
         assert_eq!(app.page, app.shortcut_page(33).unwrap());
@@ -3641,6 +4466,8 @@ mod tests {
         crate::ui::offscreen_frame(&ctx, input, |ui| app.desktop_input(ui));
         assert_eq!(app.page, Screen::Devices);
         assert_eq!(app.desk.prefs.data.pages[0], shortcut);
+        assert!(app.msg.contains(PRODUCTS[&NAGA_V2].name));
+        assert!(app.msg.contains(tr("Unavailable")));
         app.hardware.discovered(Ok(vec![NAGA_V2]));
         assert_eq!(app.shortcut_page(shortcut), Some(Screen::Product));
 
@@ -3857,29 +4684,287 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "other");
     }
     #[test]
-    fn keyboard_navigation_requires_focus_and_consumes_the_shortcut() {
-        let prefs = Preferences::default();
-        for focused in [false, true] {
+    fn tab_shortcuts_respect_text_focus_recording_and_disabled_navigation() {
+        let mut app = App::workspace(&Context::default());
+        let invoke = |app: &mut App, key: Key, modifiers: Modifiers, editing: bool| {
             let ctx = Context::default();
             let input = RawInput {
-                focused,
+                focused: true,
                 events: vec![Event::Key {
-                    key: Key::Num2,
+                    key,
                     physical_key: None,
+                    modifiers,
                     pressed: true,
                     repeat: false,
-                    modifiers: Modifiers::COMMAND,
                 }],
+                ..Default::default()
+            };
+            let mut consumed = false;
+            crate::ui::offscreen_frame(&ctx, input, |ui| {
+                if editing {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                }
+                app.desktop_input(ui);
+                consumed = ui.input(|i| {
+                    !i.events
+                        .iter()
+                        .any(|e| matches!(e,Event::Key {key:k,..} if *k==key))
+                });
+            });
+            consumed
+        };
+        let c = Modifiers::COMMAND;
+        let shifted = c | Modifiers::SHIFT;
+        app.go(Screen::Macro);
+        assert!(!invoke(&mut app, Key::W, c, true));
+        app.recorder = Some(Recorder::new(0));
+        assert!(!invoke(&mut app, Key::W, c, false));
+        app.recorder = None;
+        app.game_lights.confirm_exit = true;
+        assert!(!invoke(&mut app, Key::W, c, false));
+        app.game_lights.confirm_exit = false;
+        app.desk.prefs.data.shortcuts = false;
+        assert!(!invoke(&mut app, Key::W, c, false));
+        assert_eq!(app.page, Screen::Macro);
+        app.desk.prefs.data.shortcuts = true;
+        assert!(invoke(&mut app, Key::W, c, false));
+        assert_eq!(app.page, Screen::Dashboard);
+        assert!(invoke(&mut app, Key::T, shifted, false));
+        assert_eq!(app.page, Screen::Macro);
+        assert!(invoke(&mut app, Key::PageDown, shifted, false));
+        assert!(invoke(&mut app, Key::PageUp, c, false));
+        assert_eq!(app.page, Screen::Games);
+        assert!(invoke(&mut app, Key::Tab, Modifiers::CTRL, false));
+        assert_eq!(app.page, Screen::Macro);
+        assert!(invoke(
+            &mut app,
+            Key::Tab,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false
+        ));
+        assert_eq!(app.page, Screen::Games);
+        assert_eq!(app.pending, None);
+    }
+
+    #[test]
+    fn keyboard_navigation_requires_focus_and_consumes_the_shortcut() {
+        let prefs = Preferences::default();
+        for (focused, enabled, interrupted) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            let ctx = Context::default();
+            let mut events = vec![Event::Key {
+                key: Key::Num2,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }];
+            if interrupted {
+                events.extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+            }
+            let input = RawInput {
+                focused,
+                events,
                 ..Default::default()
             };
             let mut matched = false;
             crate::ui::offscreen_frame(&ctx, input, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
                 matched |= matches!(navigation(ui, &prefs), Some(TargetPage::Page(13)));
                 assert!(navigation(ui, &prefs).is_none());
             });
-            assert_eq!(matched, focused);
+            assert_eq!(matched, focused && enabled && !interrupted);
         }
     }
+    #[test]
+    fn fullscreen_exceptions_are_available_in_device_settings_without_hardware() {
+        for width in [390., 1200.] {
+            let ctx = Context::default();
+            crate::ui::style::configure(&ctx);
+            let mut app = App::workspace(&ctx);
+            let audio = app.automatic_audio_settings().clone();
+            for (name, folder) in [
+                (None, false),
+                (Some("chrome.exe"), false),
+                (Some("chrome.exe"), true),
+            ] {
+                if folder {
+                    app.desk
+                        .prefs
+                        .data
+                        .gaming_fullscreen_folders
+                        .insert("c:/media".into());
+                }
+                if let Some(name) = name {
+                    app.desk
+                        .prefs
+                        .data
+                        .gaming_fullscreen_exceptions
+                        .insert(name.into());
+                }
+                let saved = app.fullscreen_exceptions().clone();
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1600.))),
+                        ..Default::default()
+                    },
+                    |ui| app.device_preferences(ui),
+                );
+                let firmware = text_rects(&frame, &crate::i18n::uppercase(tr("Device firmware")));
+                let gaming = text_rects(&frame, &crate::i18n::uppercase(tr("Gaming Mode")));
+                assert_eq!(firmware.len(), 1);
+                assert_eq!(gaming.len(), 1);
+                assert!(firmware[0].bottom() < gaming[0].top());
+                assert_eq!(
+                    text_rects(&frame, tr("Fullscreen exceptions (all devices)")).len(),
+                    1
+                );
+                let save = text_rects(&frame, tr("Save changes"));
+                assert_eq!(save.len(), 1);
+                assert!(save[0].top() - gaming[0].bottom() < 420.);
+                assert!(text_rects(&frame, tr("Add application")).is_empty());
+                assert_eq!(text_rects(&frame, tr("Add folder")).len(), 1);
+                let folders = &app.desk.prefs.data.gaming_fullscreen_folders;
+                let list = crate::foreground::gaming::format_rules(&saved, folders);
+                assert_eq!(
+                    crate::foreground::gaming::parse_lines(&list),
+                    Ok((saved.clone(), folders.clone()))
+                );
+                assert_eq!(&saved, app.fullscreen_exceptions());
+                assert_eq!(&audio, app.automatic_audio_settings());
+            }
+        }
+    }
+
+    #[test]
+    fn adding_a_fullscreen_folder_keeps_the_draft_local_until_saved() -> Result<()> {
+        use crate::foreground::gaming;
+        use crate::ui::file_browser::{Browser, Kind};
+        use std::collections::BTreeSet;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Media Players");
+        std::fs::create_dir(&path)?;
+        let resolved = path.canonicalize()?;
+        let folder = gaming::folder_entry(&resolved).unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.desk.prefs.fullscreen_folder_picker = Browser::Native(Kind::ApplicationFolder, rx);
+        tx.send(Ok(Some(resolved))).unwrap();
+        let mut draft = "player*".to_owned();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.fullscreen_folder_picker(ui, &mut draft);
+        });
+        let (names, folders) = gaming::parse_lines(&draft).unwrap();
+        assert_eq!(names, BTreeSet::from(["player*".to_owned()]));
+        assert_eq!(folders, BTreeSet::from([folder]));
+        assert!(app.fullscreen_exceptions().is_empty());
+        assert!(app.desk.prefs.data.gaming_fullscreen_folders.is_empty());
+        assert!(app.save_fullscreen_exceptions(names.clone(), folders.clone()));
+        let mut reopened = App::workspace(&ctx);
+        reopened.test_desktop(&dir);
+        assert_eq!(reopened.fullscreen_exceptions(), &names);
+        assert_eq!(reopened.desk.prefs.data.gaming_fullscreen_folders, folders);
+        Ok(())
+    }
+
+    #[test]
+    fn fullscreen_exceptions_are_desktop_preferences_and_round_trip() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.gaming_fullscreen_exceptions.is_empty());
+        assert!(prefs.gaming_fullscreen_folders.is_empty());
+        assert!(
+            serde_json::to_value(&prefs)
+                .unwrap()
+                .get("gaming_fullscreen_exceptions")
+                .is_none()
+        );
+        prefs
+            .gaming_fullscreen_exceptions
+            .insert("chrome.exe".into());
+        prefs.gaming_fullscreen_exceptions.insert("firefox".into());
+        prefs.gaming_fullscreen_exceptions.insert("safari".into());
+        prefs.gaming_fullscreen_folders.insert("c:/media".into());
+        prefs.gaming_fullscreen_folders.insert("/opt/media".into());
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        let decoded = Preferences::decode(Some(&bytes)).unwrap();
+        assert_eq!(
+            decoded.gaming_fullscreen_exceptions,
+            prefs.gaming_fullscreen_exceptions
+        );
+        assert_eq!(
+            decoded.gaming_fullscreen_folders,
+            prefs.gaming_fullscreen_folders
+        );
+        let mut invalid = prefs.clone();
+        invalid.gaming_fullscreen_folders.insert("relative".into());
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&invalid).unwrap())).is_err());
+        prefs
+            .gaming_fullscreen_exceptions
+            .insert("steamwebhelper.exe*".into());
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        assert_eq!(
+            Preferences::decode(Some(&bytes))
+                .unwrap()
+                .gaming_fullscreen_exceptions,
+            prefs.gaming_fullscreen_exceptions
+        );
+        prefs.gaming_fullscreen_exceptions.insert("*".into());
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        assert!(Preferences::decode(Some(&bytes)).is_err());
+    }
+
+    #[test]
+    fn automatic_audio_preferences_are_opt_in_and_round_trip() {
+        use crate::catalog::levels::outputs::automatic::Entry;
+        let mut prefs = Preferences::decode(Some(b"{}")).unwrap();
+        assert!(!prefs.automatic_audio.playback.active());
+        assert!(!prefs.automatic_audio.capture.active());
+        assert!(!prefs.automatic_audio.gaming_playback.active());
+        assert!(!prefs.automatic_audio.gaming_capture.active());
+        assert!(!prefs.automatic_audio.gaming_enabled());
+        assert!(!prefs.automatic_audio.keep_after_gaming);
+        assert!(
+            !serde_json::to_string(&prefs)
+                .unwrap()
+                .contains("automatic_audio")
+        );
+        prefs.automatic_audio.playback.enabled = true;
+        prefs.automatic_audio.playback.order.push(Entry {
+            key: [7; 32],
+            label: "Example headphones".into(),
+            pid: None,
+            hs80: false,
+        });
+        prefs.automatic_audio.gaming_playback = prefs.automatic_audio.playback.clone();
+        // Existing preferences have no master field and preserve their opt-in.
+        assert!(prefs.automatic_audio.gaming_enabled());
+        prefs.automatic_audio.gaming_enabled = Some(false);
+        prefs.automatic_audio.keep_after_gaming = true;
+        let encoded = serde_json::to_vec(&prefs).unwrap();
+        let decoded = Preferences::decode(Some(&encoded)).unwrap();
+        assert_eq!(decoded.automatic_audio, prefs.automatic_audio);
+        assert!(decoded.automatic_audio.playback.active());
+        assert!(!decoded.automatic_audio.capture.active());
+        assert!(!decoded.automatic_audio.gaming_enabled());
+        assert!(decoded.automatic_audio.gaming_playback.active());
+        assert!(
+            decoded
+                .automatic_audio
+                .gaming_rules()
+                .iter()
+                .all(|rules| !rules.active())
+        );
+    }
+
     #[test]
     fn color_swatches_round_trip_and_older_files_load_empty() {
         let default = Preferences::default();

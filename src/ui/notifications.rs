@@ -4,6 +4,8 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Instant};
+mod queue;
+pub(super) use queue::Queue;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
@@ -34,7 +36,7 @@ impl Options {
                 ui.checkbox(&mut self.profiles, tr("Profile changes"));
                 ui.checkbox(&mut self.scenes, tr("Lighting scene changes"));
                 ui.checkbox(&mut self.dpi, tr("DPI changes"));
-                ui.checkbox(&mut self.battery, tr("Low battery and fully charged"));
+                ui.checkbox(&mut self.battery, tr("Low battery (10%) and fully charged"));
                 if !tray {
                     caption(
                         ui,
@@ -56,6 +58,7 @@ impl Options {
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 enum Kind {
     Profile,
+    Laptop,
     Battery,
     Scene,
     Dpi,
@@ -66,7 +69,7 @@ pub(super) struct State {
     slots: BTreeMap<u16, u8>,
     sensitivity: BTreeMap<u16, (u8, [u16; 2])>,
     pending: BTreeMap<(Option<u16>, Kind), (Instant, String)>,
-    shown: Option<Instant>,
+    sources: BTreeMap<u16, games::Source>,
 }
 const DELAY: Duration = Duration::from_millis(180);
 impl State {
@@ -76,15 +79,25 @@ impl State {
     }
     fn slot(&mut self, pid: u16, id: u8, name: &str) {
         if self.slots.insert(pid, id).is_some_and(|old| old != id) {
-            self.pending.remove(&(Some(pid), Kind::Dpi));
             self.queue(pid, Kind::Profile, trf!("Profile · {0}", name));
         }
     }
-    fn dpi(&mut self, pid: u16, slot: u8, dpi: [u16; 2]) {
+    // The active slot can change before the next sensor sample, even when
+    // profile notices are disabled or the new slot name is not yet known.
+    fn dpi_slot(&mut self, pid: u16, slot: u8) {
         if self
             .sensitivity
-            .insert(pid, (slot, dpi))
-            .is_some_and(|(s, old)| s == slot && old != dpi)
+            .get(&pid)
+            .is_some_and(|&(old, _)| old != slot)
+        {
+            self.pending.remove(&(Some(pid), Kind::Dpi));
+            self.sensitivity.remove(&pid);
+        }
+    }
+    fn dpi(&mut self, pid: u16, slot: u8, dpi: [u16; 2]) {
+        self.dpi_slot(pid, slot);
+        if let Some((_, old)) = self.sensitivity.insert(pid, (slot, dpi))
+            && old != dpi
         {
             let [x, y] = dpi;
             let text = if x == y {
@@ -95,10 +108,19 @@ impl State {
             self.queue(pid, Kind::Dpi, text);
         }
     }
-    fn battery(&mut self, pid: u16, level: u8, charging: bool) {
+    fn battery(&mut self, pid: u16, level: u8, charge: crate::catalog::Charge) {
+        // A missing optional report must not invent an unplug or erase
+        // the previous crossing. Level-only mice can still warn on level.
+        let charging = match charge {
+            crate::catalog::Charge::Unavailable => return,
+            _ => charge.active() == Some(true),
+        };
         let Some((old, was_charging)) = self.power.insert(pid, (level, charging)) else {
             return;
         };
+        if (old <= 10 && (charging || level > 10)) || (old == 100 && level < 100) {
+            self.pending.remove(&(Some(pid), Kind::Battery));
+        }
         if charging && level == 100 && old < 100 {
             self.queue(pid, Kind::Battery, tr("Fully charged").into());
         } else if !charging && level <= 10 && (old > 10 || was_charging) {
@@ -106,6 +128,7 @@ impl State {
         }
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
+        self.sources.remove(&pid);
         self.power.remove(&pid);
         self.slots.remove(&pid);
         self.sensitivity.remove(&pid);
@@ -117,27 +140,32 @@ impl State {
             (Instant::now(), trf!("Lighting · {0}", title)),
         );
     }
-    fn ready(&mut self, now: Instant) -> Option<(Option<u16>, String)> {
+    fn next(&mut self, now: Instant) -> Option<(Instant, Option<u16>, Kind)> {
         self.pending
             .retain(|_, (since, _)| now.saturating_duration_since(*since) < Duration::from_secs(3));
-        if self
-            .shown
-            .is_some_and(|s| now.saturating_duration_since(s) < Duration::from_millis(700))
-        {
-            return None;
-        }
-        let ((pid, kind), _) = self
-            .pending
+        self.pending
             .iter()
-            .find(|(_, (start, _))| now.saturating_duration_since(*start) >= DELAY)?;
-        let key = (*pid, *kind);
-        let (_, text) = self.pending.remove(&key)?;
-        self.shown = Some(now);
-        Some((key.0, text))
+            .filter(|(_, (start, _))| now.saturating_duration_since(*start) >= DELAY)
+            .map(|(&(pid, kind), (since, _))| (*since, pid, kind))
+            .min()
+    }
+    fn ready(&mut self, now: Instant) -> Option<(Option<u16>, String)> {
+        let (_, pid, kind) = self.next(now)?;
+        let (_, text) = self.pending.remove(&(pid, kind))?;
+        Some((pid, text))
     }
 }
 
 impl App {
+    pub(super) fn notify_laptop(&mut self, pid: u16, text: Option<String>) {
+        if let Some(text) = text
+            && self.notice_preferences().enabled
+        {
+            self.notices.queue(pid, Kind::Laptop, text);
+        } else {
+            self.notices.pending.remove(&(Some(pid), Kind::Laptop));
+        }
+    }
     pub(super) fn notify_typing(&mut self, pid: u16, label: &str) {
         let config = self.notice_preferences();
         if config.enabled && config.profiles {
@@ -163,25 +191,22 @@ impl App {
             self.notices.dpi(pid, slot, dpi);
         }
     }
-    pub(super) fn poll_notices(&mut self, ctx: &Context) {
+    fn collect_notices(&mut self, tray: bool, background: bool) -> Option<&'static str> {
         let options = self.notice_preferences();
-        let enabled = options.enabled && self.tray.is_some() && !self.stopped && !self.closing;
-        let background = enabled && !ctx.input(|i| i.focused) && self.recorder.is_none();
+        let enabled = options.enabled && tray && !self.stopped && !self.closing;
+        let background = enabled && background;
         // Discard a suppressed event now so enabling desktop notices later
         // cannot announce an old failure. The recovery dialog stays pending.
         let audio_recovery = self.audio_route.take_recovery_notice(background);
-        self.worker.monitor_dpi(enabled && options.dpi);
-        if !enabled {
-            if self.notices.shown.is_some() {
-                #[cfg(target_os = "macos")]
-                if let Some(tray) = &self.tray {
-                    tray.clear_notice();
-                }
-            }
+        let available = enabled && self.inventory_available();
+        self.worker.monitor_dpi(available && options.dpi);
+        if !available {
             self.notices = State::default();
-            return;
+            return audio_recovery;
         }
+        self.update_notice_sources();
         self.notices.pending.retain(|(_, kind), _| match kind {
+            Kind::Laptop => self.hardware.indicators.is_some(),
             Kind::Dpi => options.dpi,
             Kind::Profile => options.profiles,
             Kind::Battery => options.battery,
@@ -196,7 +221,10 @@ impl App {
         if !options.battery {
             self.notices.power.clear();
         }
-        if self.online {
+        if self.online && self.notices.sources.contains_key(&self.pid) {
+            if self.snap.slot != 0 {
+                self.notices.dpi_slot(self.pid, self.snap.slot);
+            }
             if options.profiles
                 && let Some(key) = self.snap.active_key()
             {
@@ -218,8 +246,15 @@ impl App {
             let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
                 continue;
             };
+            if !self.notices.sources.contains_key(&pid) {
+                continue;
+            }
+            let slot = self.switching.observed.get(&pid).copied();
+            if let Some(slot) = slot {
+                self.notices.dpi_slot(pid, slot);
+            }
             if options.profiles
-                && let Some(&slot) = self.switching.observed.get(&pid)
+                && let Some(slot) = slot
             {
                 let fallback = trf!("Slot {0}", slot);
                 let name = self
@@ -238,48 +273,34 @@ impl App {
         if !background {
             self.notices.pending.clear();
         }
-        let now = Instant::now();
-        if let Some(message) = audio_recovery
-            && let Some(tray) = &self.tray
-        {
-            // Use a fixed localized message, never worker or endpoint data.
-            tray.notify(tr("System audio"), tr(message));
-            self.notices.shown = Some(now);
-        } else if let Some((pid, text)) = self.notices.ready(now)
-            && let Some(tray) = &self.tray
-        {
-            let title = match pid {
-                Some(id) if id == self.pid => route(id).model.name,
-                Some(id) => PRODUCTS.get(&id).map_or("UnSynapsed", |p| p.name),
-                None => "UnSynapsed",
-            };
-            tray.notify(title, &text);
-        }
-        if !self.notices.pending.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if let Some(t) = self.notices.shown {
-            let left = Duration::from_millis(2600).saturating_sub(t.elapsed());
-            if left.is_zero() {
-                #[cfg(target_os = "macos")]
-                if let Some(tray) = &self.tray {
-                    tray.clear_notice();
-                }
-                self.notices.shown = None;
-            } else {
-                ctx.request_repaint_after(left);
-            }
-        }
+        audio_recovery
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn one_laptop_notice_per_burst_and_none_after_reconnect() {
+        let mut n = State::default();
+        for _ in 0..3 {
+            n.queue(0x02e1, Kind::Laptop, "Trackpad".into());
+        }
+        let now = Instant::now();
+        assert_eq!(
+            n.ready(now + DELAY),
+            Some((Some(0x02e1), "Trackpad".into()))
+        );
+        assert_eq!(n.ready(now + Duration::from_secs(1)), None);
+        n.queue(0x02e1, Kind::Laptop, "Speaker".into());
+        n.disconnected(0x02e1);
+        assert!(n.pending.is_empty());
+    }
+
+    #[test]
     fn no_startup_or_reconnect_notices_and_rapid_dpi_steps_are_combined() {
         let mut n = State::default();
         n.slot(9, 1, "First");
-        n.battery(9, 90, true);
+        n.battery(9, 90, crate::catalog::Charge::Known(true));
         n.dpi(9, 1, [800; 2]);
         assert!(n.pending.is_empty());
         n.dpi(9, 1, [1000; 2]);
@@ -297,9 +318,33 @@ mod tests {
         );
         n.disconnected(9);
         n.slot(9, 4, "New");
-        n.battery(9, 8, false);
+        n.battery(9, 8, crate::catalog::Charge::Known(false));
         assert!(n.pending.is_empty());
     }
+    #[test]
+    fn dpi_changes_from_the_previous_slot_expire_even_without_profile_notices() {
+        let mut n = State::default();
+        n.dpi(9, 1, [800; 2]);
+        n.dpi(9, 1, [1600; 2]);
+        n.dpi(9, 2, [3200; 2]);
+        assert!(n.ready(Instant::now() + DELAY).is_none());
+        n.dpi(9, 2, [1200; 2]);
+        assert_eq!(n.ready(Instant::now() + DELAY).unwrap().1, "1200 DPI");
+    }
+
+    #[test]
+    fn cancelled_battery_crossings_expire_before_delivery() {
+        use crate::catalog::Charge;
+        let mut n = State::default();
+        n.battery(1, 11, Charge::Known(false));
+        n.battery(1, 10, Charge::Known(false));
+        n.battery(1, 10, Charge::Known(true));
+        n.battery(2, 99, Charge::Known(true));
+        n.battery(2, 100, Charge::Known(true));
+        n.battery(2, 99, Charge::Known(true));
+        assert!(n.ready(Instant::now() + DELAY).is_none());
+    }
+
     #[test]
     fn scene_switches_share_a_single_app_notice_and_survive_one_device_leaving() {
         let mut n = State::default();
@@ -313,17 +358,40 @@ mod tests {
         );
     }
     #[test]
+    fn battery_notices_wait_for_a_confirmed_state_where_available() {
+        use crate::catalog::Charge;
+        let mut n = State::default();
+        n.battery(1, 11, Charge::Known(false));
+        n.battery(1, 10, Charge::Unavailable);
+        n.battery(1, 9, Charge::Fast);
+        n.battery(1, 8, Charge::Unavailable);
+        n.battery(2, 11, Charge::LevelOnly);
+        assert!(n.pending.is_empty());
+        n.battery(1, 7, Charge::Known(false));
+        n.battery(2, 10, Charge::LevelOnly);
+        assert_eq!(n.pending.len(), 2);
+        n.pending.clear();
+        n.battery(1, 5, Charge::Unavailable);
+        n.battery(1, 5, Charge::Known(false));
+        n.battery(2, 5, Charge::LevelOnly);
+        n.battery(1, 99, Charge::FullCurrent);
+        n.battery(1, 100, Charge::Unavailable);
+        assert!(n.pending.is_empty());
+        n.battery(1, 100, Charge::FullCurrent);
+        assert_eq!(n.pending[&(Some(1), Kind::Battery)].1, "Fully charged");
+    }
+    #[test]
     fn battery_notices_arrive_only_at_threshold_crossings() {
         let mut n = State::default();
-        n.battery(9, 11, false);
-        n.battery(9, 10, false);
-        n.battery(9, 9, false);
+        n.battery(9, 11, crate::catalog::Charge::Known(false));
+        n.battery(9, 10, crate::catalog::Charge::Known(false));
+        n.battery(9, 9, crate::catalog::Charge::Known(false));
         assert_eq!(n.pending[&(Some(9), Kind::Battery)].1, "Low battery · 10%");
         n.pending.clear();
-        n.battery(9, 99, true);
-        n.battery(9, 100, true);
-        n.battery(9, 100, false);
-        n.battery(9, 100, true);
+        n.battery(9, 99, crate::catalog::Charge::Known(true));
+        n.battery(9, 100, crate::catalog::Charge::Known(true));
+        n.battery(9, 100, crate::catalog::Charge::Known(false));
+        n.battery(9, 100, crate::catalog::Charge::Known(true));
         assert_eq!(n.pending[&(Some(9), Kind::Battery)].1, "Fully charged");
     }
 }

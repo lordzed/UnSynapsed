@@ -1,26 +1,97 @@
 use super::*;
+mod controller_led;
 use crate::{
     catalog::{Change, PRODUCTS, Readback},
-    link::Transport,
+    link::{DeviceStatus, Transport},
 };
 use std::{cell::RefCell, rc::Rc};
 
+#[test]
+fn controller_modes_never_inherit_pc_editors_or_storage() {
+    let aliases = PRODUCTS
+        .values()
+        .filter(|p| p.controller_mode_only())
+        .collect::<Vec<_>>();
+    assert_eq!(aliases.len(), 12);
+    for p in aliases {
+        let pc = &PRODUCTS[&p.model];
+        assert!(layout(pc.pid).is_some() && layout(p.pid).is_none());
+        assert!(!p.has_hardware() && !p.has_controls() && p.separate_actions().is_empty());
+        assert_eq!(p.tabs(), ["Overview"]);
+        assert!(!p.can_assign() && p.layout().buttons.is_empty());
+        assert!(!pc.layout().buttons.iter().any(|b| b.assignment_allowed(p)));
+        assert!(!p.matches_setting("polling rate"));
+        assert!(crate::catalog::onboard::spec(p.pid).is_none());
+        assert!(!crate::catalog::onboard::bluetooth(p.pid));
+        assert!(!p.switching() && calibration::spec(p.pid).is_none());
+        assert_eq!(
+            p.support(),
+            if p.bluetooth {
+                "Identification only"
+            } else {
+                "USB ID · Optional input test"
+            }
+        );
+        assert_eq!(input::supported(p.pid), !p.bluetooth);
+    }
+}
+
+#[test]
+fn controller_receivers_advertise_only_their_own_choices() {
+    for pid in [0xa59, 0xa78, 0xa79, 0x1027, 0x1032] {
+        let p = &PRODUCTS[&pid];
+        assert!(!p.controller_mode_only());
+        assert!(!p.tabs().contains(&"Calibration"));
+        assert!(p.tabs().contains(&"Power") && p.can_assign());
+        for name in ["Controller Modes", "Wireless Power Saving"] {
+            assert!(!p.matches_setting(&name.to_lowercase()), "{pid:04X}");
+            assert!(
+                !p.controls
+                    .iter()
+                    .any(|c| matches!(c, Control::Gamepad(s) if s.group()==name))
+            );
+        }
+        assert!(p.matches_setting("polling rate") && !p.matches_setting("wired polling"));
+        let raiju = matches!(pid, 0x1027 | 0x1032);
+        assert_eq!(p.matches_setting("2000"), !raiju);
+        assert_eq!(p.matches_setting("8000"), !raiju);
+        assert!(PRODUCTS[&p.model].matches_setting("2000"));
+    }
+    for pid in [0xa45, 0xa4c] {
+        let actions = PRODUCTS[&pid].separate_actions();
+        assert_eq!(actions[0], "Switch to Xbox mode (wired)");
+        assert_eq!(actions.contains(&"Active profile lighting"), pid == 0xa4c);
+    }
+    assert!(!PRODUCTS[&0x1013].can_assign());
+}
+
 #[derive(Default)]
-struct State {
-    active: u8,
-    serial: u8,
+pub(super) struct State {
+    pub(super) active: u8,
+    pub(super) serial: u8,
+    pub(super) motor_pct: u8,
     replace_after: Option<usize>,
-    dock_status: Option<u8>,
+    pub(super) dock_status: Option<u8>,
     firmware: Option<Vec<u8>>,
-    writes: Vec<Vec<u8>>,
+    pub(super) writes: Vec<Vec<u8>>,
     bad_readback: bool,
     drop_right_reply: bool,
     lose_trigger_reply: Option<u8>,
     wrong_trigger: bool,
     lost_motor: Option<u8>,
+    disconnect_on_xbox: bool,
+    led_mode: u8,
+    effect: Option<Vec<u8>>,
+    palette: Option<Vec<u8>>,
+    lost_led: bool,
+    lighting_reads: Vec<Vec<u8>>,
     regions: Option<Vec<u8>>,
     strip: Option<u8>,
     wrong_motor: bool,
+    change_after_analog_read: bool,
+    refuse_op: Option<u8>,
+    reject_op: Option<(u8, u8)>,
+    external: Option<Vec<u8>>,
 }
 
 struct Device {
@@ -30,6 +101,19 @@ struct Device {
 }
 
 impl Transport for Device {
+    fn send_observed(&mut self, packet: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        if packet[6] == 12 && self.state.borrow().refuse_op == Some(packet[7]) {
+            // Our request never reached the device, but a concurrent editor
+            // applied exactly the same value. Only that editor owns it.
+            let mut state = self.state.borrow_mut();
+            state.refuse_op = None;
+            state.external = Some(packet[5..8 + usize::from(packet[5])].into());
+            bail!("Controller write declined before sending")
+        }
+        written.set(packet[7] < 128);
+        self.send(packet)
+    }
+
     fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
         wire::encode(layout(self.pid).unwrap(), 0, packet)?;
         self.last = *packet;
@@ -44,10 +128,29 @@ impl Transport for Device {
                 if let [3, 15, 4, 1, 0, raw] = packet[5..11] {
                     state.strip = Some(raw);
                 }
+                if self.pid == 0xa4c && packet[6] == 15 && !state.bad_readback {
+                    assert_eq!(state.active, packet[8]);
+                    if packet[7] == 2 {
+                        let payload = packet[8..8 + usize::from(packet[5])].to_vec();
+                        if payload[2] == 13 {
+                            state.palette = Some(payload.clone())
+                        }
+                        state.effect = Some(payload);
+                    } else {
+                        assert_eq!(packet[7], 4);
+                        state.strip = Some(packet[10]);
+                    }
+                    if state.lost_led {
+                        bail!("lost lighting acknowledgement")
+                    }
+                }
                 if state.replace_after == Some(state.writes.len()) {
                     // Let all echoes still match. Only the peer changed.
                     state.serial = b'Y';
                 }
+            }
+            if packet[6..8] == [0, 0x53] && self.state.borrow().disconnect_on_xbox {
+                bail!("controller disconnected during mode change");
             }
             if packet[6..8] == [12, 6] && self.state.borrow().lost_motor == Some(packet[9]) {
                 self.state.borrow_mut().lost_motor = None;
@@ -70,7 +173,13 @@ impl Transport for Device {
 
     fn recv(&mut self) -> Result<[u8; 90]> {
         let mut reply = self.last;
-        let state = self.state.borrow();
+        if self.pid == 0xa4c && reply[6] == 15 && reply[7] >= 128 {
+            self.state
+                .borrow_mut()
+                .lighting_reads
+                .push(reply[5..8 + usize::from(reply[5])].to_vec());
+        }
+        let mut state = self.state.borrow_mut();
         let slot = state.active;
         if reply[7] >= 0x80 {
             let body = match reply[5..11] {
@@ -78,6 +187,16 @@ impl Transport for Device {
                     .regions
                     .clone()
                     .unwrap_or_else(|| vec![10, 1, 3, 1, 32]),
+                [1, 0, 0xd6, 0, 0, 0] if self.pid == 0xa4c => vec![state.led_mode],
+                [80, 15, 0x82, s, 0, 0] if self.pid == 0xa4c && s == slot => {
+                    state.effect.clone().expect("unexpected effect read")
+                }
+                [5, 15, 0x82, s, 0, 13] if self.pid == 0xa4c && s == slot => {
+                    state.palette.clone().expect("unexpected palette read")
+                }
+                [3, 15, 0x84, s, zone, 0] if self.pid == 0xa4c && s == slot => {
+                    vec![slot, zone, state.strip.unwrap_or(127)]
+                }
                 [3, 15, 0x84, 1, zone, 0] => vec![
                     1,
                     if state.bad_readback { 0 } else { zone },
@@ -110,7 +229,7 @@ impl Transport for Device {
                     vec![s, id, 0, 7, 0xa0, 0x3c, 0x0e, 0xe0, 0]
                 }
                 [3, 12, 0x86, s @ 1..=4, id @ 5..=8, 0] => {
-                    vec![s, if state.wrong_motor { 0 } else { id }, 0]
+                    vec![s, if state.wrong_motor { 0 } else { id }, state.motor_pct]
                 }
                 [3, 12, 0x82, s, id @ 1..=2, 0] if s == slot => vec![s, id, 50],
                 [2, 12, 0x9c, 1, 0, 0] if self.pid == 0x1013 => vec![1, 0],
@@ -131,7 +250,7 @@ impl Transport for Device {
             // following get echoes the selected hardware zone, not zero.
             let body = if reply[6] != 15
                 && !state.bad_readback
-                && let Some(write) = state.writes.iter().rev().find(|w| {
+                && let Some(write) = state.writes.iter().rev().chain(&state.external).find(|w| {
                     w[1] == reply[6]
                         && w[2] | 128 == reply[7]
                         && (!matches!(reply[7], 0x85 | 0x86 | 0x82 | 0x92 | 0x93 | 0x95 | 0x96)
@@ -143,9 +262,18 @@ impl Transport for Device {
             };
             reply[5] = body.len() as u8;
             reply[8..8 + body.len()].copy_from_slice(body);
+            if reply[6..8] == [12, 0x93] && std::mem::take(&mut state.change_after_analog_read) {
+                state.external = Some(vec![4, 12, 0x13, slot, reply[9], 8, 55]);
+            }
         }
         reply[0] = if reply[6..8] == [0, 0x93] {
             state.dock_status.unwrap_or(5)
+        } else if let Some((op, status)) = state.reject_op
+            && reply[6..8] == [12, op]
+        {
+            // Like the refusing transport, model a concurrent matching edit.
+            state.reject_op = None;
+            status
         } else {
             2
         };
@@ -154,7 +282,7 @@ impl Transport for Device {
     }
 }
 
-fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
+pub(super) fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
     let state = Rc::new(RefCell::new(State {
         active: if pid == 0xa4c { 2 } else { 1 },
         serial: b'X',
@@ -243,7 +371,10 @@ pub(in crate::catalog) fn check_route(product: &Product) {
     assert_eq!(rows.len(), product.controls.len());
     assert!(!rows.is_empty() && state.borrow().writes.is_empty());
     if product.variant == "Receiver" {
-        assert!(rows.contains(&(Control::Battery(0), Ok(Value::Battery(50, true)))));
+        assert!(rows.contains(&(
+            Control::Battery(0),
+            Ok(Value::Battery(50, crate::catalog::Charge::Known(true)))
+        )));
         assert!(!rows.iter().any(|(c, _)| c.live_only()));
     }
     assert!(rows.iter().any(|(_, v)| matches!(v, Ok(Value::Polling(_)))));
@@ -776,6 +907,193 @@ fn trigger_rejects_invalid_ranges_wrong_sides_and_unconfirmed_slot_changes() -> 
     Ok(())
 }
 #[test]
+fn trigger_preflight_does_not_undo_a_matching_external_change() -> Result<()> {
+    let (mut link, state) = device(0xa74);
+    let setting = Setting {
+        field: Field::Actuation(Side::Right),
+        slot: Some(1),
+        peer: peer(&mut link)?,
+        alternate: None,
+    };
+    let target = Value::Trigger(Trigger::Analog { start: 8, end: 55 });
+    state.borrow_mut().change_after_analog_read = true;
+    assert!(setting.write(&mut link, target).is_err());
+    assert!(state.borrow().writes.is_empty());
+    assert_eq!(setting.read(&mut link)?, target);
+    Ok(())
+}
+
+#[test]
+fn a_trigger_mode_switch_must_recheck_the_original_bank() -> Result<()> {
+    let (mut link, state) = device(0xa74);
+    let setting = Setting {
+        field: Field::Actuation(Side::Right),
+        slot: Some(1),
+        peer: peer(&mut link)?,
+        alternate: None,
+    };
+    state.borrow_mut().change_after_analog_read = true;
+    let target = Value::Trigger(Trigger::Digital {
+        point: 84,
+        rapid: true,
+    });
+    assert!(setting.write(&mut link, target).is_err());
+    assert!(state.borrow().writes.is_empty());
+    assert_eq!(
+        setting.read(&mut link)?,
+        Value::Trigger(Trigger::Analog { start: 8, end: 55 })
+    );
+    Ok(())
+}
+
+fn controller_edits() -> [(u8, Field, Value); 5] {
+    let analog = Value::Trigger(Trigger::Analog { start: 8, end: 55 });
+    let digital = Value::Trigger(Trigger::Digital {
+        point: 84,
+        rapid: true,
+    });
+    [
+        (0x13, Field::Actuation(Side::Right), analog),
+        (0x15, Field::Actuation(Side::Right), digital),
+        (0x16, Field::Actuation(Side::Right), digital),
+        (5, Field::PreventDouble, Value::Toggle(true)),
+        (6, Field::Motors, Value::Motors([1; 4])),
+    ]
+}
+
+#[test]
+fn controller_rejection_is_not_a_lost_acknowledgement() -> Result<()> {
+    for status in [3, 4, 5] {
+        for (op, field, value) in controller_edits() {
+            let (mut link, state) = device(0xa74);
+            let setting = Setting {
+                field,
+                slot: Some(1),
+                peer: peer(&mut link)?,
+                alternate: None,
+            };
+            state.borrow_mut().reject_op = Some((op, status));
+            let (result, evidence) = crate::link::observe_edit(|| setting.write(&mut link, value));
+            let err = result.unwrap_err();
+            let s = state.borrow();
+            assert!(s.reject_op.is_none());
+            assert_eq!(
+                err.downcast_ref::<DeviceStatus>()
+                    .and_then(|s| s.code_for(link.pid)),
+                Some(status),
+                "op {op:#x}, {err:#}"
+            );
+            // Writing the digital bank selects digital mode first. A refusal
+            // leaves the other editor's bank and that mode untouched.
+            let expected: &[u8] = match (op, status) {
+                (0x16, 4) => &[0x15, 0x16, 0x16, 0x15],
+                (0x16, _) => {
+                    assert!(
+                        format!("{err:#}").contains("Trigger was edited by another controller")
+                    );
+                    &[0x15, 0x16]
+                }
+                (_, 4) => &[op, op],
+                _ => &[op],
+            };
+            if status == 4 {
+                assert!(evidence == crate::link::EditWrite::Acknowledged);
+            } else {
+                assert!(evidence == crate::link::EditWrite::Attempted);
+            }
+            assert_eq!(s.writes.iter().map(|w| w[2]).collect::<Vec<_>>(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_change_during_recovery_preserves_the_original_device_status() -> Result<()> {
+    for (op, field, value, warning) in [
+        (
+            6,
+            Field::Motors,
+            Value::Motors([1; 4]),
+            "Check vibration motors [5]",
+        ),
+        (
+            5,
+            Field::PreventDouble,
+            Value::Toggle(true),
+            "Could not restore both thumbsticks",
+        ),
+    ] {
+        let (mut link, state) = device(0xa78);
+        let setting = Setting {
+            field,
+            slot: Some(1),
+            peer: peer(&mut link)?,
+            alternate: None,
+        };
+        state.borrow_mut().replace_after = Some(1);
+        state.borrow_mut().reject_op = Some((op, 4));
+        let err = setting.write(&mut link, value).unwrap_err();
+        assert!(format!("{err:#}").contains(warning), "{err:#}");
+        let status = err.downcast_ref::<DeviceStatus>().expect("missing timeout");
+        assert_eq!(status.code_for(link.pid), Some(4));
+        assert_eq!(status.code_for(0xa79), None);
+        assert_eq!(state.borrow().writes.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_peer_change_after_both_stick_writes_identifies_both_unrestored_sides() -> Result<()> {
+    let (mut link, state) = device(0xa78);
+    let setting = Setting {
+        field: Field::PreventDouble,
+        slot: Some(1),
+        peer: peer(&mut link)?,
+        alternate: None,
+    };
+    state.borrow_mut().replace_after = Some(2);
+    let error = setting.write(&mut link, Value::Toggle(true)).unwrap_err();
+    let reason = "Controller or active profile changed. Read controls again";
+    assert!(
+        format!("{error:#}").contains(&format!(
+            "Right Thumbstick: {reason}\nLeft Thumbstick: {reason}"
+        )),
+        "{error:#}"
+    );
+    assert_eq!(state.borrow().writes.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn controller_recovery_only_restores_reports_that_reached_the_transport() -> Result<()> {
+    for (op, field, value) in controller_edits() {
+        let (mut link, state) = device(0xa74);
+        let setting = Setting {
+            field,
+            slot: Some(1),
+            peer: peer(&mut link)?,
+            alternate: None,
+        };
+        state.borrow_mut().refuse_op = Some(op);
+        let (result, evidence) = crate::link::observe_edit(|| setting.write(&mut link, value));
+        let err = result.unwrap_err();
+        assert!(!err.is::<DeviceStatus>(), "{err:#}");
+        let state = state.borrow();
+        assert!(state.refuse_op.is_none());
+        if op == 0x16 {
+            // We selected digital mode before the other editor changed its
+            // bank. Stop and report the conflict without overwriting either.
+            assert_eq!(state.writes, [[3, 12, 0x15, 1, 2, 1]]);
+            assert!(err.to_string().contains("recovery incomplete"));
+        } else {
+            assert!(state.writes.is_empty(), "op {op:#x}");
+            assert!(evidence == crate::link::EditWrite::NotSent);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn trigger_mode_and_bank_recover_when_a_write_reply_is_lost() -> Result<()> {
     for lost in [0x15, 0x16, 0x13] {
         let (mut l, state) = device(0xa74);
@@ -882,6 +1200,134 @@ fn mismatched_motor_reply_stops_and_partial_update_restores_individual_motors() 
             .collect::<Vec<_>>(),
         [5, 6, 7, 7, 6, 5]
     );
+    Ok(())
+}
+
+#[test]
+fn v3_xbox_return_is_one_exact_command_on_a_confirmed_wired_controller() -> Result<()> {
+    use crate::catalog::{Session, units::Unit};
+    use std::time::{Duration, Instant};
+    for pid in [0xa45, 0xa4c] {
+        let pair = xbox::route(pid).unwrap();
+        let (mut link, state) = device(pid);
+        let (c, v) = read_controls(&PRODUCTS[&pid], &mut link)
+            .into_iter()
+            .find(|(c, _)| matches!(c,Control::Gamepad(s) if s.is_polling()))
+            .unwrap();
+        let unit = Unit::new(pid, b"test", 1);
+        let v = v.unwrap();
+        let mut editor = Session::from_controls(link, vec![(c, v)], Some(state.borrow().active));
+        let request = || xbox::Request::review(unit, c, v).unwrap();
+        let approved = || {
+            let mut r = request();
+            r.approve();
+            r
+        };
+        let plugged = || vec![unit];
+        assert!(
+            request()
+                .simulate(&mut editor, plugged, Instant::now())
+                .is_err()
+        );
+        assert!(
+            approved()
+                .simulate(
+                    &mut editor,
+                    plugged,
+                    Instant::now() + Duration::from_secs(6)
+                )
+                .is_err()
+        );
+        assert!(
+            approved()
+                .simulate(
+                    &mut editor,
+                    || vec![unit, Unit::new(pair.xbox, b"other", 2)],
+                    Instant::now()
+                )
+                .is_err()
+        );
+        assert!(
+            approved()
+                .simulate(
+                    &mut editor,
+                    || vec![unit, Unit::new(pair.pc, b"other", 2)],
+                    Instant::now()
+                )
+                .is_err()
+        );
+        let count = std::cell::Cell::new(0);
+        assert!(
+            approved()
+                .simulate(
+                    &mut editor,
+                    || if count.replace(1) == 0 {
+                        vec![unit]
+                    } else {
+                        vec![Unit::new(pid, b"test", 2)]
+                    },
+                    Instant::now()
+                )
+                .is_err()
+        );
+        assert!(xbox::Request::review(unit.persistent(), c, v).is_none());
+        assert!(xbox::Request::review(Unit::paired(pid, b"radio"), c, v).is_none());
+        for wrong in [pair.xbox, 0xa74, 0xa78, 0xa57, 0x1013] {
+            assert!(xbox::Request::review(Unit::new(wrong, b"other", 1), c, v).is_none());
+        }
+        assert!(xbox::Request::review(unit, c, Value::Polling(500)).is_none());
+        if pid == 0xa4c {
+            state.borrow_mut().dock_status = Some(2);
+            assert!(
+                approved()
+                    .simulate(&mut editor, plugged, Instant::now())
+                    .is_err()
+            );
+            state.borrow_mut().dock_status = None;
+            state.borrow_mut().serial = b'Y';
+            assert!(
+                approved()
+                    .simulate(&mut editor, plugged, Instant::now())
+                    .is_err()
+            );
+            state.borrow_mut().serial = b'X';
+        }
+        let old = state.borrow().active;
+        state.borrow_mut().active = 3;
+        assert!(
+            approved()
+                .simulate(&mut editor, plugged, Instant::now())
+                .is_err()
+        );
+        state.borrow_mut().active = old;
+        assert!(state.borrow().writes.is_empty());
+        state.borrow_mut().disconnect_on_xbox = pid == 0xa4c;
+        let watch = approved().simulate(&mut editor, plugged, Instant::now())?;
+        assert_eq!(watch.unit(), unit);
+        assert!(editor.0.is_none());
+        assert!(
+            approved()
+                .simulate(&mut editor, plugged, Instant::now())
+                .is_err()
+        );
+        assert_eq!(state.borrow().writes, [[1, 0, 0x53, 1]]);
+        assert!(PRODUCTS[&pair.xbox].controls.is_empty());
+        assert!(layout(pair.xbox).is_none());
+        assert!(
+            !PRODUCTS[&pid]
+                .controls
+                .iter()
+                .any(|c| matches!(c,Control::Gamepad(s) if s.switches_usb()))
+        );
+        let route = layout(pid).unwrap();
+        let encoded = wire::encode(route, 13, &xbox::RETURN)?;
+        assert_eq!(&encoded[..10], &[4, 0, 13, 0, 0, 0, 1, 0, 83, 1]);
+        for index in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 87, 88, 89] {
+            let mut malformed = xbox::RETURN;
+            malformed[index] ^= if index == 7 { 0x80 } else { 1 };
+            assert!(wire::encode(route, 13, &malformed).is_err(), "{index}");
+        }
+    }
     Ok(())
 }
 

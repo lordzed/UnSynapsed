@@ -139,17 +139,24 @@ impl Camera {
     }
 }
 
-struct Camera(File, Option<u8>);
+struct Camera(File, Option<u8>, Extension);
 
-pub(super) fn open(device: Device) -> Result<impl Driver> {
+pub(super) fn open(pid: u16, device: Device) -> Result<impl Driver> {
+    ensure!(pid == device.pid, "Camera changed during discovery");
+    let xu = Extension::for_pid(pid)?;
     Ok(Camera(
         verified_file(&device)?,
-        extension_id(&device, Extension::Image),
+        extension_id(&device, xu),
+        xu,
     ))
 }
 
 pub(super) fn firmware(device: Device, xu: Extension, query: [u8; 8]) -> Result<[u8; 8]> {
-    Camera(verified_file(&device)?, extension_id(&device, xu)).exchange_xu(xu, query)
+    ensure!(
+        Extension::for_pid(device.pid)? == xu,
+        "Camera changed during discovery"
+    );
+    open(device.pid, device)?.exchange(query)
 }
 
 pub(super) fn verified_file(device: &Device) -> Result<File> {
@@ -222,6 +229,11 @@ impl Query {
             "Camera field unavailable or not writable"
         );
         Ok(())
+    }
+    fn manual_default(&self, p: Property, before: Dial) -> Option<i32> {
+        let range = self.range(p, before.auto).ok()?;
+        (before.auto != Some(true) && range.same_range(before) && range.accepts(self.default_value))
+            .then_some(self.default_value)
     }
     fn range(&self, p: Property, auto: Option<bool>) -> Result<Dial> {
         let (kind, unit) = match p {
@@ -342,8 +354,45 @@ struct Switch {
     manual: i32,
     auto: i32,
 }
+impl Switch {
+    // V4L2 exposes the automatic switch and manual value as separate
+    // controls. Confirm the switch before using a newly active field.
+    fn apply(
+        &self,
+        automatic: bool,
+        mut read: impl FnMut() -> Result<i32>,
+        mut select: impl FnMut(i32) -> Result<()>,
+        write_manual: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // A successful mode write can be followed by a lost read.
+        // Retry only the read, never the SET or a conflicting value.
+        let mut current = || read().or_else(|_| read());
+        let next = if automatic { self.auto } else { self.manual };
+        let switched = next != self.value;
+        if switched {
+            select(next)?;
+            ensure!(current()? == next, "The camera did not switch mode");
+        }
+        if automatic {
+            return Ok(());
+        }
+        if let Err(error) = write_manual() {
+            if switched && current()? == self.manual {
+                select(self.value).context("Could not restore the original mode")?;
+                ensure!(
+                    current()? == self.value,
+                    "Could not restore the original mode"
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl Camera {
-    fn exchange_xu(&self, xu: Extension, mut packet: [u8; 8]) -> Result<[u8; 8]> {
+    fn exchange_xu(&self, mut packet: [u8; 8]) -> Result<[u8; 8]> {
+        let xu = self.2;
         let (set, get) = xu.selectors();
         for (selector, access) in [(set, 2), (get, 1)] {
             let mut len = [0; 2];
@@ -365,9 +414,12 @@ impl Camera {
 
 impl Driver for Camera {
     fn exchange(&self, packet: [u8; 8]) -> Result<[u8; 8]> {
-        self.exchange_xu(Extension::Image, packet)
+        self.exchange_xu(packet)
     }
 
+    fn manual_default(&self, p: Property, before: Dial) -> Option<i32> {
+        self.query(control_id(p)).ok()?.manual_default(p, before)
+    }
     fn read(&self, p: Property) -> Result<Dial> {
         let id = control_id(p);
         let mode = self.automatic(p)?;
@@ -378,23 +430,6 @@ impl Driver for Camera {
     }
     fn write(&self, p: Property, v: Dial) -> Result<()> {
         let mode = self.automatic(p)?;
-        ensure!(mode.is_some() == v.auto.is_some(), "Camera mode changed");
-        let mut restore = None;
-        if let Some(s) = mode {
-            let next = if v.auto == Some(true) {
-                s.auto
-            } else {
-                s.manual
-            };
-            if next != s.value {
-                self.set(s.id, next)?;
-                ensure!(self.get(s.id)? == next, "The camera did not switch mode");
-                restore = Some(s);
-            }
-            if v.auto == Some(true) {
-                return Ok(());
-            }
-        }
         let id = control_id(p);
         let change = || -> Result<()> {
             let range = self.query(id)?.range(p, v.auto)?;
@@ -404,22 +439,96 @@ impl Driver for Camera {
             );
             self.set(id, v.value)
         };
-        if let Err(e) = change() {
-            if let Some(s) = restore
-                && self.get(s.id)? == s.manual
-            {
-                self.set(s.id, s.value)
-                    .context("Could not restore the original mode")?;
+        match (mode, v.auto) {
+            (Some(mode), Some(auto)) => {
+                mode.apply(auto, || self.get(mode.id), |n| self.set(mode.id, n), change)
             }
-            return Err(e);
+            (None, None) => change(),
+            _ => anyhow::bail!("Camera mode changed"),
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v4l2_mode_checks_retry_only_a_lost_read_and_respect_external_changes() {
+        let run = |replies: &[Option<i32>], accept: bool| {
+            let mode = Switch {
+                id: 0x009a_0901,
+                value: 3,
+                manual: 1,
+                auto: 3,
+            };
+            let mut writes = Vec::new();
+            let mut attempts = 0;
+            let mut reads = replies.iter();
+            let result = mode.apply(
+                false,
+                || {
+                    reads
+                        .next()
+                        .expect("unexpected mode read")
+                        .context("No mode reply")
+                },
+                |value| {
+                    writes.push(value);
+                    Ok(())
+                },
+                || {
+                    attempts += 1;
+                    ensure!(accept, "Rejected");
+                    Ok(())
+                },
+            );
+            (result.is_ok(), writes, attempts)
+        };
+        assert_eq!(run(&[None, Some(1)], true), (true, vec![1], 1));
+        assert_eq!(run(&[None, None, Some(1)], true), (false, vec![1], 0));
+        assert_eq!(run(&[Some(0), Some(1)], true), (false, vec![1], 0));
+        assert_eq!(
+            run(&[Some(1), Some(1), Some(3)], false),
+            (false, vec![1, 3], 1)
+        );
+        assert_eq!(run(&[Some(1), Some(0)], false), (false, vec![1], 1));
+    }
+
+    #[test]
+    fn camera_defaults_use_the_live_v4l2_step_and_property_id() {
+        let p = Property::Focus;
+        let mut q = Query {
+            id: control_id(p),
+            kind: 1,
+            min: 0,
+            max: 400,
+            step: 5,
+            default_value: 135,
+            ..Default::default()
+        };
+        let before = q.range(p, Some(false)).unwrap();
+        assert_eq!(q.manual_default(p, before), Some(135));
+        assert_eq!(
+            q.manual_default(
+                p,
+                Dial {
+                    auto: Some(true),
+                    ..before
+                }
+            ),
+            None
+        );
+        assert_eq!(q.manual_default(Property::Exposure, before), None);
+        q.default_value = 137;
+        assert_eq!(q.manual_default(p, before), None);
+        q.default_value = 135;
+        q.max = 500;
+        assert_eq!(q.manual_default(p, before), None);
+        q.max = 400;
+        q.flags = 1;
+        assert_eq!(q.manual_default(p, before), None);
+    }
 
     #[test]
     fn v4l2_only_accepts_the_requested_manual_image_range() {
@@ -469,8 +578,21 @@ fn extension_requires_one_matching_control_interface_and_both_selectors() {
 }
 
 #[test]
+fn v2_pro_uses_only_its_own_single_selector_extension() {
+    let xu = Extension::V2Pro;
+    let mut d = vec![9, 4, 2, 0, 1, 14, 1, 0, 0, 26, 0x24, 6, 9];
+    d.extend_from_slice(b"RAZER_USBCAM_EXT");
+    d.extend_from_slice(&[1, 1, 4, 1, 1, 0]);
+    assert_eq!(extension(&d, 2, xu), Some(9));
+    assert_eq!(extension(&d, 2, Extension::Image), None);
+    assert_eq!(extension(&d, 2, Extension::V2X), None);
+    d[33] = 2;
+    assert_eq!(extension(&d, 2, xu), None);
+}
+
+#[test]
 fn v2x_version_requires_its_own_extension_and_selector_five() {
-    let xu = Extension::V2XVersion;
+    let xu = Extension::V2X;
     let mut d = vec![9, 4, 2, 0, 1, 14, 1, 0, 0, 26, 0x24, 6, 9];
     d.extend_from_slice(&xu.bytes());
     d.extend_from_slice(&[5, 1, 4, 1, 0x10, 0]);

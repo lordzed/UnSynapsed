@@ -10,9 +10,11 @@ mod platform;
 #[path = "camera/windows.rs"]
 mod platform;
 
+pub mod defaults;
 #[cfg(any(windows, target_os = "linux", test))]
 mod extension;
 pub mod framing;
+pub mod shortcut;
 pub use framing::{Framing, Views};
 mod isp;
 #[cfg(any(windows, target_os = "linux"))]
@@ -201,7 +203,7 @@ pub(super) fn supported(pid: u16) -> bool {
 }
 
 pub(super) fn firmware_supported(pid: u16) -> bool {
-    supported(pid) && matches!(pid, 0x0e08 | 0x0e0b | 0x0e0c)
+    supported(pid) && matches!(pid, 0x0e08 | 0x0e0a..=0x0e0c)
 }
 
 // A manual version check only. Never enumerate image settings, open a
@@ -239,6 +241,9 @@ trait Driver {
 
     /// Check availability, range and permissions on every read.
     fn read(&self, property: Property) -> Result<Dial>;
+    fn manual_default(&self, _property: Property, _before: Dial) -> Option<i32> {
+        None
+    }
     fn write(&self, property: Property, value: Dial) -> Result<()>;
 }
 
@@ -266,7 +271,7 @@ pub(super) fn open(pid: u16) -> Result<(Session, Readings)> {
     #[cfg(any(windows, target_os = "linux"))]
     {
         let device = unique(pid, platform::devices()?)?;
-        let driver = platform::open(device).context("Cannot open camera controls")?;
+        let driver = platform::open(pid, device).context("Cannot open camera controls")?;
         Ok(Session::read(pid, Box::new(driver)))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -376,7 +381,11 @@ impl Session {
         );
         Ok(())
     }
-    fn update(&self, changes: &[(Property, Dial, Dial)]) -> Result<()> {
+    fn update(
+        &self,
+        changes: &[(Property, Dial, Dial)],
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut done = Vec::new();
         for &(p, old, new) in changes {
             self.confirm(p, old)?;
@@ -386,7 +395,8 @@ impl Session {
                 p.label()
             );
         }
-        let mut write = || -> Result<()> {
+        let write = || -> Result<()> {
+            before_write()?;
             for &(p, old, new) in changes {
                 if new.same(old) {
                     continue;
@@ -396,6 +406,13 @@ impl Session {
                 self.set(p, old, new)
                     .with_context(|| format!("{} write failed", p.label()))?;
                 self.confirm(p, new)?;
+            }
+            // A later image or PTZ adjustment can invalidate an earlier
+            // one. Verify the whole preset, including unchanged fields.
+            if changes.len() > 1 {
+                for &(p, _, new) in changes {
+                    self.confirm(p, new)?;
+                }
             }
             ensure!(!done.is_empty(), "No camera setting changed");
             Ok(())
@@ -437,21 +454,7 @@ impl Session {
             "Read the camera before editing"
         );
         if let (Value::Framing(old), Value::Framing(new)) = (change.previous, change.next) {
-            ensure!(
-                self.frame() == Some(old),
-                "Camera view changed. Read again."
-            );
-            let mut changes = old
-                .parts()
-                .zip(new.parts())
-                .map(|((p, a), (_, b))| (p, a, b))
-                .collect::<Vec<_>>();
-            // Center the camera before zooming out. When zooming in, the
-            // wider pan and tilt ranges become available after the zoom.
-            if new.axes[0].value < old.axes[0].value {
-                changes.rotate_left(1);
-            }
-            return self.update(&changes);
+            return self.move_to(old, new, || Ok(()));
         }
         if let (Value::Picture(old), Value::Picture(new)) = (change.previous, change.next) {
             ensure!(
@@ -463,7 +466,7 @@ impl Session {
                 .zip(new.parts())
                 .map(|((p, a), (_, b))| (p, a, b))
                 .collect::<Vec<_>>();
-            return self.update(&changes);
+            return self.update(&changes, || Ok(()));
         }
         let old = self.initial(p).context("Read this camera property first")?;
         ensure!(p.value(old) == change.previous, "Stale camera setting");
@@ -472,7 +475,33 @@ impl Session {
             Value::Optics(v) => v,
             _ => bail!("Invalid camera value"),
         };
-        self.update(&[(p, old, new)])
+        self.update(&[(p, old, new)], || Ok(()))
+    }
+
+    fn move_to(
+        &self,
+        old: Framing,
+        new: Framing,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.frame() == Some(old)
+                && old.valid(self.pid)
+                && new.valid(self.pid)
+                && old.same_range(new),
+            "Camera view changed. Read again."
+        );
+        let mut changes = old
+            .parts()
+            .zip(new.parts())
+            .map(|((p, a), (_, b))| (p, a, b))
+            .collect::<Vec<_>>();
+        // Center the camera before zooming out. When zooming in, the
+        // wider pan and tilt ranges become available after the zoom.
+        if new.axes[0].value < old.axes[0].value {
+            changes.rotate_left(1);
+        }
+        self.update(&changes, before_write)
     }
 }
 
@@ -603,6 +632,7 @@ mod presets {
         fields: Rc<RefCell<Vec<(Property, Dial)>>>,
         log: Rc<RefCell<Vec<Property>>>,
         fail: Option<Property>,
+        brightness_after_balance: Option<u8>,
     }
     impl Hardware {
         fn new(image: super::Picture) -> Self {
@@ -610,6 +640,7 @@ mod presets {
                 fields: Rc::new(RefCell::new(image.parts().collect())),
                 log: Default::default(),
                 fail: None,
+                brightness_after_balance: None,
             }
         }
         fn session(&self, pid: u16) -> Session {
@@ -647,6 +678,12 @@ mod presets {
             self.log.borrow_mut().push(p);
             ensure!(self.fail != Some(p), "test write failed");
             self.set(p, d);
+            if p == Property::Balance
+                && d.auto == Some(false)
+                && let Some(level) = self.brightness_after_balance
+            {
+                self.set(Brightness, Dial::level(level));
+            }
             Ok(())
         }
     }
@@ -725,6 +762,23 @@ mod presets {
             }
         }
     }
+    #[test]
+    fn a_preset_must_confirm_earlier_and_unchanged_fields_after_the_last_write() {
+        for pid in [0xe06, 0xe08] {
+            let base = Picture::draft(pid).unwrap();
+            let next = base.preset(pid, 1).unwrap();
+            let mut io = Hardware::new(base);
+            io.brightness_after_balance = Some(22);
+            let result = io.session(pid).apply(image(pid, base, next));
+            assert!(result.is_err());
+            let mut expected = base;
+            expected.levels[0] = 22;
+            assert_eq!(io.session(pid).picture(), Some(expected));
+            let brightness_writes = io.log.borrow().iter().filter(|&&p| p == Brightness).count();
+            assert_eq!(brightness_writes, usize::from(pid == 0xe06));
+        }
+    }
+
     #[test]
     fn failed_preset_undoes_only_fields_confirmed_written() {
         let pid = 0xe06;

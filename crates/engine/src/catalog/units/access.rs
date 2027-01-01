@@ -15,6 +15,9 @@ fn audio_interface(p: &Product) -> Option<i32> {
 
 pub fn interface(pid: u16) -> Option<i32> {
     let product = PRODUCTS.get(&pid)?;
+    if crate::pairing::fixed_children(pid).is_some() {
+        return Some(0);
+    }
     if product.bluetooth || product.variant == "Shared" {
         return None;
     }
@@ -63,8 +66,47 @@ pub fn permission_check(unit: super::Unit) -> Option<impl FnOnce() -> Option<Per
 // parents. Do not give desktop apps access to an ordinary keyboard or to
 // reports converted to keystrokes by the razermouse driver.
 fn dpi_rule(pid: u16) -> String {
+    button_rule(pid, 1, [0, 1], false)
+}
+
+/// Only construct after identifying a unique private array on this USB unit.
+/// Never add input permissions to normal device setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseButtons {
+    pid: u16,
+    index: u8,
+    protocol: [u8; 2],
+}
+impl MouseButtons {
+    pub(crate) fn for_hypershift(
+        pid: u16,
+        index: i32,
+        [class, sub, proto]: [u8; 3],
+    ) -> Option<Self> {
+        let index = u8::try_from(index).ok()?;
+        (index != 0
+            && class == 3
+            && matches!((sub, proto), (0, 0 | 1) | (1, 1))
+            && interface(pid).is_some_and(|ctl| ctl != i32::from(index)))
+        .then_some(Self {
+            pid,
+            index,
+            protocol: [sub, proto],
+        })
+    }
+    pub fn command(self) -> String {
+        button_rule(self.pid, self.index, self.protocol, true)
+    }
+}
+
+fn button_rule(pid: u16, index: u8, [subclass, protocol]: [u8; 2], hypershift: bool) -> String {
+    let (key, suffix) = if hypershift {
+        ("SHIFT", "hypershift")
+    } else {
+        ("DPI", "dpi")
+    };
     format!(
-        r#"printf '%s\n' 'ACTION=="add|change", SUBSYSTEM=="hidraw", DRIVERS=="hid-generic", ENV{{.UNSYNAPSED_DPI_{pid:04X}}}="1"' 'SUBSYSTEM=="hidraw", ENV{{.UNSYNAPSED_DPI_{pid:04X}}}=="1", SUBSYSTEMS=="usb", ATTRS{{bInterfaceClass}}=="03", ATTRS{{bInterfaceSubClass}}=="00", ATTRS{{bInterfaceProtocol}}=="01", ATTRS{{bInterfaceNumber}}=="01", ENV{{.UNSYNAPSED_DPI_{pid:04X}}}="2"' 'SUBSYSTEM=="hidraw", ENV{{.UNSYNAPSED_DPI_{pid:04X}}}=="2", ATTRS{{idVendor}}=="1532", ATTRS{{idProduct}}=="{pid:04x}", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-unsynapsed-{pid:04x}-dpi.rules && sudo udevadm control --reload"#
+        r#"printf '%s\n' 'ACTION=="add|change", SUBSYSTEM=="hidraw", DRIVERS=="hid-generic", ENV{{.UNSYNAPSED_{key}_{pid:04X}}}="1"' 'SUBSYSTEM=="hidraw", ENV{{.UNSYNAPSED_{key}_{pid:04X}}}=="1", SUBSYSTEMS=="usb", ATTRS{{bInterfaceClass}}=="03", ATTRS{{bInterfaceSubClass}}=="{subclass:02x}", ATTRS{{bInterfaceProtocol}}=="{protocol:02x}", ATTRS{{bInterfaceNumber}}=="{index:02x}", ENV{{.UNSYNAPSED_{key}_{pid:04X}}}="2"' 'SUBSYSTEM=="hidraw", ENV{{.UNSYNAPSED_{key}_{pid:04X}}}=="2", ATTRS{{idVendor}}=="1532", ATTRS{{idProduct}}=="{pid:04x}", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-unsynapsed-{pid:04x}-{suffix}.rules && sudo udevadm control --reload"#
     )
 }
 
@@ -75,7 +117,7 @@ fn direct_rule(pid: u16) -> String {
 }
 
 fn pairing_receiver(pid: u16) -> bool {
-    crate::pairing::RECEIVERS.iter().any(|r| r.0 == pid)
+    crate::pairing::is_receiver(pid)
 }
 
 /// Protocol 2.5 scan notifications are on interface 1. This can carry
@@ -257,7 +299,9 @@ mod tests {
                 continue;
             };
             let normal = commands(pid).unwrap();
-            assert!(found.contains(&pid));
+            // The optional bulk rule is intentionally limited to accessories.
+            // Bundled receivers get an individual command for the selected ID.
+            assert_eq!(found.contains(&pid), !crate::pairing::original::host(pid));
             assert!(pairing.contains(&format!(r#"ATTRS{{idProduct}}=="{pid:04x}""#)));
             assert!(pairing.contains(r#"ATTRS{bInterfaceNumber}=="01""#));
             assert!(pairing.contains(&format!("70-unsynapsed-{pid:04x}-pairing.rules")));
@@ -282,10 +326,12 @@ mod tests {
             (0x0568, 4),
             (0x00e8, 3),
             (0x00f1, 3),
+            (0x0904, 0),
+            (0x0a21, 0),
         ] {
             assert_eq!(interface(pid), Some(expected));
         }
-        for pid in [0x0572, 0x0116, 0xffff] {
+        for pid in [0x0572, 0x0116, 0x0a65, 0xffff] {
             assert!(commands(pid).is_none());
         }
         for p in PRODUCTS.values() {
@@ -293,7 +339,7 @@ mod tests {
                 assert!(p.interface.is_none() && !p.dedicated());
                 continue;
             };
-            assert!(!p.bluetooth && p.variant != "Shared");
+            assert!(!p.bluetooth && (p.variant != "Shared" || matches!(p.pid, 0x0904 | 0x0a21)));
             let index = interface(p.pid).unwrap();
             assert!((0..=6).contains(&index));
             assert!(rule.contains(&format!(r#"ATTRS{{bInterfaceNumber}}=="{index:02x}""#)));

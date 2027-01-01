@@ -3,6 +3,7 @@
 //! reads other controls or the UI's next inventory refresh fails.
 use super::{
     profile::{Control as FanControl, Curve, Plan, Temperatures},
+    recovery::{auto_warning, return_auto},
     sensors::Reader,
     *,
 };
@@ -36,6 +37,7 @@ pub struct Rule {
     status: Status,
     last: Instant,
     monitor: bool,
+    separate: bool,
     boost: Option<Box<hyperboost::Boost>>,
 }
 
@@ -52,6 +54,7 @@ impl Rule {
         profile: String,
         policy: Policy,
         prev: Setting,
+        attempted: &mut bool,
     ) -> Result<Self> {
         ensure!(
             pid == prev.pid && !profile.trim().is_empty(),
@@ -59,27 +62,36 @@ impl Rule {
         );
         let plan = match &policy {
             Policy::Follow(plan) => {
-                plan.validate(pid)?;
+                plan.validate_follow(prev)?;
                 plan.clone()
             }
             Policy::HyperBoost { .. } => Plan::new(pid, Some(prev)),
         };
-        let (link, allowed) = s.0.as_ref().context("Read performance controls first")?;
+        let (link, allowed) = s.0.as_mut().context("Read performance controls first")?;
         ensure!(
             link.pid == pid
                 && allowed.contains(&(Control::PerformanceMode, Value::PerformanceMode(prev))),
             "Refresh the requested system first"
         );
         ensure!(
-            prev == read(&mut s.0.as_mut().unwrap().0)?,
+            prev == read(link)?,
             "Cooling settings changed. Refresh the system."
         );
+        // Checking the firmware, SKU and pad does not start a session.
+        // Keep the editor link and distinguish a refused start from a
+        // failed activation (which may already have changed either fan).
+        let boost = match policy {
+            Policy::Follow(_) => None,
+            Policy::HyperBoost { blade, pad } => {
+                Some(hyperboost::Boost::open(link, prev, blade, pad)?)
+            }
+        };
         let (link, _) = s.0.take().unwrap();
         let mut rule = Self::new(link, source, plan, profile, prev);
-        let startup = match policy {
-            Policy::Follow(_) => rule.select(),
-            Policy::HyperBoost { blade, pad } => {
-                let mut boost = hyperboost::Boost::open(&mut rule.link, prev, blade, pad)?;
+        *attempted = true;
+        let startup = match boost {
+            None => rule.select(),
+            Some(mut boost) => {
                 let result = boost.begin(&mut rule.link, source).map(|setting| {
                     rule.status.setting = setting;
                     rule.status.pad_rpm = Some(boost.target());
@@ -95,7 +107,7 @@ impl Rule {
         };
         if let Err(err) = startup {
             if let Err(restore) = rule.release() {
-                bail!("{err:#}. {restore:#}")
+                return Err(err.context(format!("{restore:#}")));
             }
             return Err(err);
         }
@@ -123,6 +135,7 @@ impl Rule {
             },
             last: Instant::now(),
             monitor: false,
+            separate: false,
             boost: None,
         }
     }
@@ -134,8 +147,13 @@ impl Rule {
         let mut next = old;
         edit(&mut next);
         if old != next {
-            change_with(&mut self.link, self.power, old, next)?;
-            self.status.setting = self.read()?;
+            // Keep the exact verified result. A new read can fail after a
+            // successful write or adopt another controller's newer target.
+            let (setting, separate) = change_with(&mut self.link, self.power, old, next)?;
+            if !old.fixed() && setting.fixed() {
+                self.separate = separate;
+            }
+            self.status.setting = setting;
         }
         Ok(())
     }
@@ -146,6 +164,7 @@ impl Rule {
             bail!("{reason}");
         }
         let pid = current.pid;
+        self.status.plan.validate_follow(current)?;
         let bank = self.status.plan.bank(current.battery);
         let m = bank.definition(pid, current.battery)?;
         let code = m.code(current.battery);
@@ -164,16 +183,21 @@ impl Rule {
         }
         self.update(|v| v.select(code))?;
         if let Some(pair) = tune.levels {
-            for (idx, v) in pair.into_iter().enumerate() {
+            for _ in 0..2 {
+                let current = self
+                    .status
+                    .setting
+                    .levels
+                    .context("System did not return the current CPU and GPU levels")?;
+                if current == pair {
+                    break;
+                }
+                let next = m.next_levels(current, pair)?;
+                self.update(|s| s.levels = Some(next))?;
                 ensure!(
-                    self.status.setting.levels.is_some(),
-                    "System did not return the current CPU and GPU levels"
+                    self.status.setting.levels == Some(next),
+                    "The system adjusted the performance preset. Refresh to see the current levels."
                 );
-                self.update(|s| {
-                    if let Some(levels) = &mut s.levels {
-                        levels[idx] = v;
-                    }
-                })?;
             }
         }
         self.status.temps = temps;
@@ -242,14 +266,17 @@ impl Rule {
         if desired == old {
             return Ok(());
         }
-        let mut touched = [false; 4];
-        if let Err(e) = apply_fans(&mut self.link, self.power, old, desired, &mut touched) {
+        let mut writes = FanWrites::default();
+        if let Err(e) = apply_fans(&mut self.link, self.power, old, desired, &mut writes) {
             // A stopped curve cannot safely coast at either temperature's
             // target. Release the last confirmed and interrupted sample.
-            if let Err(release) = self.release_owned(desired, touched) {
-                bail!("{e:#}. {release:#}");
+            if let Err(release) = self.release_owned(desired, writes) {
+                return Err(e.context(format!("{release:#}")));
             }
             return Err(e.context("Check the fan controller"));
+        }
+        if !old.fixed() {
+            self.separate = writes.separate;
         }
         self.status.setting = desired;
         Ok(())
@@ -259,9 +286,9 @@ impl Rule {
             self.monitor = false;
             return boost.release(&mut self.link, self.power);
         }
-        self.release_owned(self.status.setting, [false; 4])
+        self.release_owned(self.status.setting, FanWrites::default())
     }
-    fn release_owned(&mut self, requested: Setting, touched: [bool; 4]) -> Result<()> {
+    fn release_owned(&mut self, requested: Setting, mut writes: FanWrites) -> Result<()> {
         if !self.monitor {
             return Ok(());
         }
@@ -273,9 +300,15 @@ impl Rule {
             read_ids(l)? == prior.fans.map(|x| x.id),
             "The fan list changed. Check cooling manually."
         );
-        let failed = return_auto(l, requested, |l, i, fan| {
+        let separate = if prior.fixed() {
+            self.separate
+        } else {
+            writes.separate
+        };
+        writes.observe_manual(l, requested);
+        let failed = return_auto(l, requested, prior.code, separate, |l, i, fan| {
             let previous = prior.fans[i].target;
-            if previous == 0 && !touched[i] {
+            if previous == 0 && !writes.mode[i] {
                 return Ok(None);
             }
             let mut state = read_mode(l, fan.id)?;
@@ -286,11 +319,8 @@ impl Rule {
             if state != (prior.code, true) {
                 return Ok(None);
             }
-            if previous != 0 {
-                let current = read_byte(l, 0x81, fan.id)?;
-                if current != previous && !(touched[i] && current == fan.target) {
-                    return Ok(None);
-                }
+            if !writes.owns_target(l, i, previous, fan)? {
+                return Ok(None);
             }
             let code = match (self.power)() {
                 Ok(b) if b != prior.battery => definition_for_power(l.pid, b)?,
@@ -298,37 +328,54 @@ impl Rule {
             };
             Ok(Some(code))
         });
-        ensure!(
-            failed.is_empty(),
-            "Check fan control immediately. Auto could not be confirmed for {}",
-            failed.join(", ")
-        );
+        // On unplug the EC can move the whole pair to its battery preset
+        // before we request Auto. A different preset still blocks a SET.
+        // Accept the handoff only after verifying every selector together.
+        if !failed.is_empty()
+            && prior.fixed()
+            && !separate
+            && read_with(l, self.power).is_ok_and(|now| {
+                now.battery != prior.battery
+                    && !now.fixed()
+                    && now.fans.map(|f| f.id) == prior.fans.map(|f| f.id)
+            })
+        {
+            return Ok(());
+        }
+        ensure!(failed.is_empty(), auto_warning(&failed));
         Ok(())
     }
     pub fn stop(mut self) -> Result<()> {
         self.release()
     }
     pub fn tick(&mut self) -> Result<()> {
-        if self.last.elapsed() < Duration::from_secs(1) {
-            return Ok(());
-        }
         if let Some(boost) = &mut self.boost {
-            ensure!(
-                self.last.elapsed() < Duration::from_secs(5),
-                "Temperature sampling was interrupted"
-            );
+            if !hyperboost::due(self.last.elapsed())? {
+                return Ok(());
+            }
             boost.step(&mut self.link, self.power, &mut self.status)?;
             self.last = Instant::now();
+            return Ok(());
+        }
+        if self.last.elapsed() < Duration::from_secs(1) {
             return Ok(());
         }
         let battery = (self.power)()?;
         if battery != self.status.setting.battery {
             self.release()?;
             let next = self.read()?;
+            // Release leaves external targets alone. Never reclaim them as
+            // the baseline for the next bank, even on the same preset.
             ensure!(
-                next.code == self.status.setting.code
-                    || next.name() == "Balanced"
-                    || next.name() == "Battery Saver",
+                next.battery == battery
+                    && next.fans.map(|f| f.id) == self.status.setting.fans.map(|f| f.id),
+                CHANGED
+            );
+            ensure!(
+                !next.fixed()
+                    && (next.code == self.status.setting.code
+                        || next.name() == "Balanced"
+                        || next.name() == "Battery Saver"),
                 "An external power preset is active"
             );
             self.status.setting = next;
@@ -387,13 +434,12 @@ impl Request {
         let plan = match &self.plan {
             None => return "Stop following power changes?".to_owned(),
             Some((Policy::Follow(plan), _)) => plan,
-            Some((Policy::HyperBoost { .. }, _)) => return "Start HyperBoost on this Blade and the connected cooling pad? Keep the vents clear. The pad runs at 2400 RPM when either temperature is unavailable. Stopping restores the previous automatic mode if power permits. After an unexpected exit, check the laptop and pad settings.".into(),
+            Some((Policy::HyperBoost { .. }, _)) => return "Start HyperBoost on this Blade and the connected cooling pad? Keep the vents clear. The app targets 2400 RPM if either temperature is missing and keeps any higher target. Stopping restores the previous automatic mode if power permits. After an unexpected exit, check the laptop and pad settings.".into(),
         };
         let summary = |battery| {
             let bank = plan.bank(battery);
-            let mode = bank
-                .definition(self.pid, battery)
-                .map_or("Unavailable", |v| v.name);
+            let definition = bank.definition(self.pid, battery).ok();
+            let mode = definition.map_or("Unavailable", |v| v.name);
             let tuning = bank.tuning();
             let speed = match tuning.control {
                 FanControl::Auto => "Auto".to_owned(),
@@ -403,7 +449,12 @@ impl Request {
                     tuning.curve.as_ref().map_or("Manual", |v| v.source.name())
                 ),
             };
-            format!("{mode} · {speed}")
+            let mut summary = format!("{mode} · {speed}");
+            if let Some(pair) = tuning.levels {
+                summary.push_str(" · ");
+                summary.push_str(&describe_levels(definition, pair));
+            }
+            summary
         };
         format!(
             "Use “{}” on {} and follow power changes?\n\nPlugged In    {}\nOn Battery    {}\n\nThe current preset applies now. Manual curves use local sensors while UnSynapsed runs. Slower speeds can increase temperatures. Stopping returns managed fans to Auto. The performance mode may persist.",

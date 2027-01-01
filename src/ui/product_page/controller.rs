@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     game_input::quick::{Keyboard, Quick, can_toggle_input},
     game_keys::{
-        depth::{self, Mappings},
+        depth::Mappings,
         pad::{self, Control, Destination, Port},
     },
 };
@@ -156,13 +156,23 @@ impl Palette {
                         ctx.set_cursor_icon(CursorIcon::Grab);
                     }
                 }
-                if r.drag_started_by(PointerButton::Primary) {
+                let primary = primary_pointer(&r);
+                if self.dragging && !(primary && (r.dragged() || r.drag_stopped())) {
+                    self.dragging = false;
+                    self.selected = None;
+                }
+                if primary && r.drag_started() {
                     self.selected = ctx
                         .input(|i| i.pointer.press_origin())
                         .and_then(|p| at(p, b));
                     self.dragging = self.selected.is_some();
-                } else if r.clicked() {
-                    self.selected = hovered.filter(|c| Some(*c) != self.selected);
+                } else if r.clicked() && (primary || !r.clicked_by(PointerButton::Primary)) {
+                    let choice = if primary {
+                        edit_position(&r).and_then(|p| at(p, b))
+                    } else {
+                        hovered
+                    };
+                    self.selected = choice.filter(|c| Some(*c) != self.selected);
                 }
                 for &c in Control::ALL {
                     let over = hovered == Some(c) || self.selected == Some(c);
@@ -191,7 +201,43 @@ pub(super) fn available(p: &Product) -> bool {
     p.layout()
         .buttons
         .iter()
-        .any(|b| Port::Controller.available(p, b))
+        .any(|b| Port::Controller.editable(p, b))
+}
+
+pub(super) fn travel_needs_usb(p: &Product) -> bool {
+    !crate::game_keys::depth::live(p) && pad::supported(p.model)
+}
+fn has_cards(p: &Product) -> bool {
+    p.pid == p.model
+        && !p.bluetooth
+        && p.layout()
+            .buttons
+            .iter()
+            .any(|b| Port::Controller.editable(p, b) && !pad::digital(p, b))
+}
+
+pub(super) fn card_names(p: &Product) -> Vec<&'static str> {
+    if !has_cards(p) {
+        return vec![];
+    }
+    let mut names = vec![];
+    if Quick::ALL.iter().any(|q| q.available(p)) {
+        names.push("Quick Remapping");
+    }
+    names.extend(["Gamepad Tester", "Gamepad Input Customization"]);
+    names
+}
+
+// Layout only. The switch panel still owns its reads, profile and writes.
+pub(super) fn inline_switches(p: &Product) -> bool {
+    use crate::catalog::onboard::actuation as table;
+    has_cards(p)
+        && table::behavior::zones(p.pid)
+        && !table::behavior::interrupts(p.pid)
+        && !crate::game_keys::interrupt::supported(p.pid)
+        && !table::gaming::available(p.pid)
+        && !table::modtap::available(p.pid)
+        && !table::priority_on_customize(p.pid)
 }
 
 fn assigned(profile: Option<&Profiles>) -> BTreeMap<Control, String> {
@@ -206,9 +252,6 @@ fn assigned(profile: Option<&Profiles>) -> BTreeMap<Control, String> {
             _ => None,
         })
         .collect()
-}
-fn accepts(p: &Product, b: &Input) -> bool {
-    Port::Controller.available(p, b) && (pad::digital(p, b) || depth::original(p, b).is_ok())
 }
 
 impl Page {
@@ -239,9 +282,10 @@ impl App {
             return Drop::default();
         };
         let (mouse, released, down) = ui.input(|i| {
+            let release = primary_release(i);
             (
-                i.pointer.interact_pos(),
-                i.pointer.primary_released(),
+                release.or_else(|| i.pointer.interact_pos()),
+                release.is_some(),
                 i.pointer.primary_down(),
             )
         });
@@ -250,7 +294,7 @@ impl App {
                 ui.clip_rect().contains(*pos) && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
             })
             .and_then(|pos| b.at(pos))
-            .filter(|&idx| accepts(p, &p.layout().buttons[idx]));
+            .filter(|&idx| Port::Controller.editable(p, &p.layout().buttons[idx]));
         if palette.dragging {
             if released {
                 palette.dragging = false;
@@ -287,7 +331,7 @@ impl App {
 
     pub(super) fn assign_control(&mut self, p: &Product, i: usize, control: Control) {
         let key = &p.layout().buttons[i];
-        if !accepts(p, key) {
+        if !Port::Controller.editable(p, key) {
             self.info(format!("Choose a key that supports {}.", control.label()));
             return;
         }
@@ -342,26 +386,8 @@ impl App {
         }
     }
 
-    pub(super) fn controller_cards_visible(&self, p: &Product) -> bool {
-        self.product.shows_controller(p.pid)
-            && available(p)
-            && p.pid == p.model
-            && !p.bluetooth
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
-    }
-
     pub(super) fn controller_connection_hint(&self, ui: &mut Ui, p: &Product) {
-        if self.product.shows_controller(p.pid)
-            && available(p)
-            && (p.pid != p.model || p.bluetooth)
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
-        {
+        if self.product.shows_controller(p.pid) && travel_needs_usb(p) {
             caption(
                 ui,
                 tr("Connect by USB for quick remapping and live controller testing."),
@@ -369,37 +395,19 @@ impl App {
         }
     }
 
-    pub(super) fn controller_card_names(&self, p: &Product) -> Vec<&'static str> {
-        if !self.controller_cards_visible(p) {
-            return vec![];
-        }
-        let mut names = vec![];
-        if Quick::ALL.iter().any(|q| q.available(p)) {
-            names.push("Quick Remapping");
-        }
-        names.extend(["Gamepad Tester", "Gamepad Input Customization"]);
-        names
-    }
-
-    // This is layout-only: the existing switch panel keeps ownership of its reads,
-    // local profile and verified writes.
     pub(super) fn inline_controller_switches(&self, p: &Product) -> bool {
-        use crate::catalog::onboard::actuation as table;
-        self.controller_cards_visible(p)
-            && table::behavior::zones(p.pid)
-            && !table::behavior::interrupts(p.pid)
-            && !table::gaming::available(p.pid)
-            && !table::modtap::available(p.pid)
-            && !table::priority_on_customize(p.pid)
+        self.product.shows_controller(p.pid) && inline_switches(p)
     }
 
     pub(super) fn controller_card(&mut self, ui: &mut Ui, p: &Product, name: &str) -> bool {
-        if !self.controller_card_names(p).contains(&name) {
+        if !self.product.shows_controller(p.pid) || !card_names(p).contains(&name) {
             return false;
         }
         let mut edit = None;
         let set = self.library.products.get(&p.model);
-        let mut keys = set.map(Keyboard::get).unwrap_or_default();
+        let mut keys = set
+            .map(Keyboard::get)
+            .unwrap_or_else(|| Keyboard::initial(p.model));
         let was = keys;
         match name {
             "Quick Remapping" => {
@@ -454,6 +462,10 @@ impl App {
                         ui,
                         if keys.passthrough {
                             tr("Keep typing with the other keys during playback.")
+                        } else if crate::game_input::device_scoped() {
+                            tr(
+                                "Mutes ordinary keys on this device while the selected game has focus.",
+                            )
                         } else {
                             tr(
                                 "Mutes ordinary keys across keyboards while the selected game has focus. Escape and system shortcuts stay available.",
@@ -464,10 +476,11 @@ impl App {
                 }
                 ui.add_enabled_ui(keys.passthrough || !can_toggle_input(p), |ui| {
                     field_switch(ui, &mut keys.override_mapped, tr(Keyboard::OVERRIDE));
-                    caption(
-                        ui,
-                        tr("Suppress keyboard input for mapped controls during playback."),
-                    );
+                    caption(ui, if crate::game_input::device_scoped() {
+                        tr("Suppress keyboard input for mapped controls during playback.")
+                    } else {
+                        tr("During playback, matching keys on all keyboards are muted while the game has focus.")
+                    });
                 });
             }
             "Gamepad Tester" => {
@@ -517,6 +530,92 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_drops_and_taps_use_the_released_control_and_key() {
+        use crate::ui::test_input;
+        let ctx = Context::default();
+        let (mut app, _script) = App::scripted(&ctx);
+        let p = &PRODUCTS[&719];
+        app.product.pid = Some(p.pid);
+        app.product.section = p.tabs().iter().position(|&tab| tab == "Customize").unwrap();
+        app.product.controller.open = true;
+        let keys = ["KEY_A", "KEY_S"].map(|id| {
+            p.layout()
+                .buttons
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == id)
+                .unwrap()
+        });
+        let draw = |app: &mut App, events| {
+            let mut positions = [Pos2::ZERO; 2];
+            let mut drop = Drop::default();
+            let out = test_input::frame(&ctx, 1000., events, |ui| {
+                let (mut bounds, _) = ui.allocate_exact_size(vec2(1000., 380.), Sense::hover());
+                app.product
+                    .controller
+                    .layout(ui, p, &app.library, &mut app.boards, &mut bounds);
+                let board = boards::Board::new(ui, p.model, bounds, &keys);
+                positions = keys.map(|(i, _)| board.bounds(i).center());
+                drop = app.controller_drop(ui, p, &board);
+            });
+            (drop, positions, out)
+        };
+        let (_, [a, s], out) = draw(&mut app, vec![]);
+        let image = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("controller image");
+        let from = Rect::from_points(&path(Control::A, image)).center();
+        let [hover, press, moved, release] = test_input::drag(from, a, PointerButton::Primary);
+        draw(&mut app, vec![hover, press]);
+        let held = draw(&mut app, vec![Event::PointerMoved(s)]).0;
+        assert_eq!(held.highlight, Some(keys[1].0));
+        assert!(held.target.is_none());
+        let drop = draw(&mut app, vec![moved, release, Event::PointerMoved(s)]).0;
+        assert_eq!(drop.target, Some((keys[0].0, Control::A)));
+        assert!(app.product.controller.selected.is_none());
+
+        for interruption in test_input::interruptions(a)
+            .into_iter()
+            .chain([vec![test_input::touch(TouchPhase::Cancel, a)], vec![]])
+        {
+            app.product.controller.open = true;
+            draw(&mut app, vec![]);
+            let [hover, press, moved, release] = test_input::drag(from, a, PointerButton::Primary);
+            draw(&mut app, vec![hover, press]);
+            draw(&mut app, vec![moved]);
+            assert!(app.product.controller.dragging);
+            if interruption.is_empty() {
+                test_input::frame(&ctx, 1000., vec![], |_| {});
+            } else {
+                draw(&mut app, interruption);
+            }
+            assert!(draw(&mut app, vec![release]).0.target.is_none());
+            assert!(app.product.controller.selected.is_none());
+        }
+        draw(&mut app, vec![]);
+        for event in test_input::mixed_drag(from, a) {
+            assert!(draw(&mut app, vec![event]).0.target.is_none());
+        }
+        assert!(app.product.controller.selected.is_none());
+        let other = Rect::from_points(&path(Control::B, image)).center();
+        for (after, choice) in [
+            (Event::PointerMoved(other), Some(Control::A)),
+            (Event::PointerGone, None),
+        ] {
+            let [hover, press, _, release] = test_input::drag(from, from, PointerButton::Primary);
+            draw(&mut app, vec![hover, press]);
+            assert!(draw(&mut app, vec![release, after]).0.target.is_none());
+            assert_eq!(app.product.controller.selected, choice);
+        }
+    }
+
     #[test]
     fn all_controller_controls_are_visible_and_hittable() {
         assert_eq!(SHAPES.len(), Control::ALL.len());

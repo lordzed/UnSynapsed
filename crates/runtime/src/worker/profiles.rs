@@ -2,9 +2,10 @@
 //! creates a profile slot or changes the device operating mode.
 use super::*;
 use crate::catalog::onboard::{Inventory as Slots, Request, Response};
-use crate::link::commands;
+mod overlay;
 mod polling;
 use anyhow::{bail, ensure};
+pub use overlay::Overlay;
 pub(super) use polling::RatePolicy;
 use polling::activate_rate;
 
@@ -70,7 +71,7 @@ impl Local {
         );
         if p.local_names().next().is_some()
             && let MacroResolution::UploadRequired =
-                link.resolve_for_apply(&check, &mut p, &self.macros, upload)?
+                link.resolve_for_apply(&mut check, &mut p, &self.macros, upload)?
         {
             return Ok(None);
         }
@@ -98,10 +99,13 @@ impl Local {
 
 #[derive(Clone, Debug)]
 pub struct Switch {
+    pub overlay: Option<Box<Overlay>>,
     pub pid: u16,
     pub target: Slot,
     pub from: Option<Slot>,
     pub mouse: bool,
+    /// Both ends of a linked-game switch must be safe to revisit.
+    pub temporary: bool,
     pub resume_only: bool,
     pub rule: Option<Box<Profile>>,
 }
@@ -112,6 +116,7 @@ pub enum Active {
 }
 
 pub struct Switched {
+    pub overlay: Option<Box<Overlay>>,
     pub previous: Slot,
     pub selected: Slot,
     pub active: Active,
@@ -120,11 +125,26 @@ pub struct Switched {
     pub warning: Option<String>,
 }
 
+pub(super) const SOURCE_CHANGED: &str = "The active profile changed. Choose the profile again.";
+
 impl Switch {
+    pub(super) fn source_changed(&self, id: u8, key: Option<&Slot>) -> bool {
+        self.from
+            .as_ref()
+            .is_some_and(|from| from.id != id || key.is_some_and(|now| !from.matches(now)))
+    }
+
     fn check(&self, active: &Slot, destination: &Slot) -> Result<()> {
+        if self.temporary || self.overlay.is_some() {
+            ensure!(
+                crate::catalog::onboard::can_reselect(self.pid, active)
+                    && crate::catalog::onboard::can_reselect(self.pid, destination),
+                "Slots without a stable profile ID can’t be linked."
+            );
+        }
         ensure!(
-            self.from.as_ref().is_none_or(|old| old.matches(active)),
-            "The active profile changed. Choose the profile again."
+            !self.source_changed(active.id, Some(active)),
+            SOURCE_CHANGED
         );
         ensure!(
             self.target.matches(destination),
@@ -175,21 +195,25 @@ fn select_existing(
         })?;
     }
     link.verify()?;
+    if old != id {
+        // Ending live effects can outlast a same-number replacement.
+        // Keep both actual headers even for a legacy name-only link.
+        ensure!(
+            link.mouse_key(old)? == before && link.mouse_key(id)? == dest,
+            "Profile identity changed during selection"
+        );
+    }
     ensure!(
         link.slot()? == old && link.onboard_mode()? == 0,
         "Profile or mode changed during selection"
     );
     if old != id {
-        // A lost write acknowledgement must never issue a second switch.
-        let sent = commands::ACTIVE_SLOT.write(link, 1, &[id]);
-        if let Err(reason) = link.confirm(|l| Ok(l.slot()? == id), "Profile switch") {
-            return Err(sent.err().unwrap_or(reason))
-                .context("The device did not confirm the profile switch");
-        }
+        link.switch_mouse_slot(id)
+            .context("The device did not confirm the profile switch")?;
     }
     link.verify()?;
     ensure!(
-        link.slot()? == id && link.mouse_key(id)? == dest,
+        link.slot()? == id && link.mouse_key(id)? == dest && link.onboard_mode()? == 0,
         "Profile identity changed during selection"
     );
     Ok((before, dest))
@@ -201,6 +225,19 @@ fn supported_rule(p: &Profile, route: Route, limit: u16) -> bool {
 }
 
 impl Session {
+    pub(super) fn read_macro_storage(&mut self, pid: u16) -> Result<crate::device::MacroStorage> {
+        ensure!(
+            crate::device::MacroStorage::supported(pid),
+            "No stored macros on this device"
+        );
+        if matches!(pid, WIRED | DONGLE | DOCK) {
+            let link = self.link.as_mut().context("Connect the mouse first")?;
+            ensure!(link.pid == pid, "Mouse connection changed");
+            return link.macro_storage();
+        }
+        crate::pairing::radio::controls(pid, &self.radios)?.macro_storage()
+    }
+
     // A directory read must not open an editor, release a local profile,
     // toggle driver mode, or read/upload the contents of any macro.
     pub(super) fn read_slots(&mut self, pid: u16) -> Result<Vec<Slot>> {
@@ -237,7 +274,20 @@ impl Session {
         inv.slots.keys().map(|&id| inv.key(id)).collect()
     }
 
-    pub(super) fn switch_profile(&mut self, mut ticket: Switch) -> Result<Switched> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn switch_profile(&mut self, ticket: Switch) -> Result<Switched> {
+        self.switch_profile_with_updates(ticket, &|_| {})
+    }
+
+    pub(super) fn switch_profile_with_updates(
+        &mut self,
+        mut ticket: Switch,
+        send: &dyn Fn(Reply),
+    ) -> Result<Switched> {
+        ensure!(
+            !ticket.mouse || ticket.overlay.is_none(),
+            "The active local profile changed"
+        );
         if !ticket.mouse {
             let pid = ticket.pid;
             let _connection = crate::catalog::onboard::bluetooth(pid)
@@ -252,8 +302,20 @@ impl Session {
             };
             ensure!(!inv.driver, DEVICE_DRIVER);
             let previous = inv.key(inv.active)?;
+            if ticket.source_changed(inv.active, Some(&previous)) {
+                // Inspection advanced the physical-switch monitor. The next
+                // poll cannot report this change to the original editor.
+                self.extra.switched(pid, inv.active, Some(previous), send);
+                bail!(SOURCE_CHANGED);
+            }
             let selected = inv.key(ticket.target.id)?;
             ticket.check(&previous, &selected)?;
+            let mut overlay = ticket.overlay.take();
+            let returning = if let Some(overlay) = &mut overlay {
+                overlay.prepare(self, &ticket, &previous)?
+            } else {
+                false
+            };
             let next = if previous == selected {
                 if !ticket.resume_only
                     && let Some(local) = self.extra.local.get(&pid)
@@ -276,11 +338,22 @@ impl Session {
                 "Unexpected profile after switching"
             );
             self.extra.local.remove(&pid);
+            // The slot is already confirmed. An outside edit to an input
+            // must leave it untouched, without an attempted second switch.
+            let mut warning = None;
+            if returning
+                && let Some(held) = &mut overlay
+                && let Err(e) = held.restore(self, &selected)
+            {
+                warning = Some(format!("{e:#}"));
+                overlay = None;
+            }
             return Ok(Switched {
+                overlay,
                 previous,
                 selected,
                 active: Active::Catalog(next),
-                warning: None,
+                warning,
             });
         }
         let l = self.link.as_mut().context("Connect the mouse first")?;
@@ -380,7 +453,7 @@ impl Session {
             && current.needs_receiver_restart()
             && rule.hz == current.hz
             && snap.stored_hz == Some(current.hz)
-            && rule.desired(snap.battery, snap.charging, false, "") == current.hz
+            && rule.desired(snap.battery, snap.charging, false, "") == Some(current.hz)
             && (!rule.smart || rule.game_hz == current.hz)
             && let Err(e) = l.restart_receiver(current, &selected)
         {
@@ -443,6 +516,7 @@ impl Session {
         self.live.overlay(&mut snap.profile);
         self.overlay_policy(&mut snap);
         Ok(Switched {
+            overlay: None,
             previous,
             selected,
             active: Active::Mouse(Box::new(snap)),
@@ -510,10 +584,12 @@ mod tests {
             ..Default::default()
         };
         let switch = Switch {
+            overlay: None,
             pid: DOCK,
             target: Slot::named(2, "Games"),
             from: Some(Slot::named(1, "Default")),
             mouse: true,
+            temporary: false,
             resume_only: false,
             rule: Some(Box::default()),
         };

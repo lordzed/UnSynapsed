@@ -12,6 +12,7 @@ impl LiveEffects {
             }
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_ambient(&self) -> bool {
         self.previews
             .values()
@@ -94,6 +95,12 @@ impl LiveEffects {
             .find(|r| r.id == l.pid)
             .context("Unknown lighting connection")?;
         for (&target, program) in &request.targets {
+            program.require_live_buttons()?;
+            if matches!(program, Program::Layers(t) if t.button_triggered()) {
+                let arrival = crate::catalog::scenes::lighting_arrival(connection.pid)
+                    .context("Lighting connection changed")?;
+                game::check(l, l.pid, Some(arrival))?;
+            }
             let previous = self.previews.get(&target);
             ensure!(
                 previous.map(|r| &r.0) == request.replacing.get(&target)
@@ -140,10 +147,22 @@ impl LiveEffects {
         );
         let mut prepared = BTreeMap::new();
         for (target, program) in request.targets {
+            // Explicit Studio tuning needs timed colors. The normal preset
+            // stays native, and profile/zone programs never enter this path.
+            let program = match program {
+                Program::Preset(light) if !light.playback.is_default() => {
+                    Program::Layers(light.preset_timeline().context("Invalid lighting scene")?)
+                }
+                other => other,
+            };
+            let owner = Scene::player(l, target)?;
+            if let Some(current) = owner.dock {
+                self.check_dock(&current)?;
+            }
             let previous = self.previews.get(&target);
             let slot_key = if let Some((_, prior)) = previous {
                 prior.check_slot(l, slot, true)?;
-                prior.slot_key.clone().or_else(|| startup.clone())
+                prior.key().cloned().or_else(|| startup.clone())
             } else {
                 startup.clone()
             };
@@ -229,6 +248,7 @@ impl LiveEffects {
             prepared.insert(
                 target,
                 Scene {
+                    owner: Some(owner),
                     slot,
                     slot_key,
                     start: request.start,
@@ -278,6 +298,52 @@ impl LiveEffects {
 mod tests {
     use super::*;
     use crate::studio::{Kind, Layer, Timeline};
+    #[test]
+    fn tuned_quick_effects_use_live_colors_and_restore_mouse_and_dock() -> Result<()> {
+        let mut link = LiveEffects::lit_mock()?;
+        let slot = link.slot()?;
+        let ids = [route(link.pid).model.zones[0].0, DOCK_ZONE];
+        let original = ids.map(|id| link.read_light_raw(id, 0).unwrap());
+        let stored = ids.map(|id| link.read_light_raw(id, slot).unwrap());
+        let mut live = LiveEffects::default();
+        let preset = |effect, fps| {
+            Program::Preset(Light {
+                effect,
+                playback: crate::studio::Playback {
+                    fps,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let request = Request {
+            pid: link.pid,
+            slot,
+            token: 57,
+            start: Instant::now(),
+            replacing: BTreeMap::new(),
+            targets: [
+                (Target::Mouse, preset(3, 30)),
+                (Target::Dock, preset(6, 15)),
+            ]
+            .into(),
+        };
+        live.preview(&mut link, request, None)?;
+        assert!(live.animated());
+        assert_eq!(
+            live.frame_interval(),
+            crate::studio::ambient::Rate::new(15).interval()
+        );
+        for id in ids {
+            assert_eq!(link.read_light(id, 0)?.effect, 1);
+        }
+        live.stop_preview(&mut link, Some(57))?;
+        assert!(!live.animated());
+        assert_eq!(ids.map(|id| link.read_light_raw(id, 0).unwrap()), original);
+        assert_eq!(ids.map(|id| link.read_light_raw(id, slot).unwrap()), stored);
+        Ok(())
+    }
+
     #[test]
     fn linked_profile_lighting_is_zone_scoped_reversible_and_never_stored() -> Result<()> {
         let mut l = LiveEffects::lit_mock()?;
@@ -334,6 +400,7 @@ mod tests {
             pid: l.pid,
             slot: Some(slot),
             turns: &turns,
+            origin: Default::default(),
         };
         live.brightness(&mut l, Target::Mouse, None, scope, &mut memory)?;
         assert_eq!(l.read_light_raw(first, 0)?.1, 0);
@@ -412,6 +479,7 @@ mod tests {
             pid: l.pid,
             slot: Some(l.slot().unwrap()),
             turns: &turns,
+            origin: Default::default(),
         };
         let on = l.read_light_raw(DOCK_ZONE, 0).unwrap();
         assert_eq!(

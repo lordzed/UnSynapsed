@@ -52,11 +52,13 @@ fn profile_timeout_retries_only_reads_and_reconnect_publishes_the_actual_slot() 
             }),
         });
         let switch = Switch {
+            overlay: None,
             pid: DOCK,
             mouse: true,
             from: Some(Slot::named(1, "Default")),
             target: Slot::named(2, "Second"),
             rule: None,
+            temporary: false,
             resume_only: false,
         };
         let queued = Request {

@@ -17,14 +17,13 @@ fn level<T: Copy + Into<i32> + TryFrom<i32>>(
 fn decimal(ui: &mut Ui, name: &str, v: &mut f64, lo: f64, hi: f64, unit: &str) {
     ui.horizontal(|ui| {
         ui.label(name);
-        ui.add(
-            egui::DragValue::new(v)
-                .range(lo..=hi)
+        ui.add(numeric_drag(v, lo..=hi, |field| {
+            field
                 .speed(0.1)
                 .fixed_decimals(1)
                 .suffix(unit)
-                .update_while_editing(false),
-        );
+                .update_while_editing(false)
+        }));
     });
 }
 fn dial(ui: &mut Ui, value: &mut bool, one: &str, two: &str) {
@@ -169,86 +168,7 @@ fn equalizer(ui: &mut Ui, v: &mut Curve, banks: &Presets) {
         index = i;
     }
     ui.data_mut(|d| d.insert_temp(id, index));
-    let b = &mut v.bands[index];
-    egui::Frame::new()
-        .fill(egui::Color32::from_gray(41))
-        .corner_radius(4)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                field_switch(ui, &mut b.on, &trf!("Band {0}", index + 1));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ComboBox::from_id_salt(id.with("shape"))
-                        .selected_text(tr(b.filter.name()))
-                        .show_ui(ui, |ui| {
-                            for k in Filter::ALL {
-                                ui.selectable_value(&mut b.filter, k, tr(k.name()));
-                            }
-                        });
-                });
-            });
-            ui.add_enabled_ui(b.on, |ui| {
-                let mut q = f64::from(b.q) / 10.;
-                let mut g = f64::from(b.gain) / 10.;
-                let mut fields = |ui: &mut Ui, field: usize| {
-                    let width = ui.available_width();
-                    match field {
-                        0 => {
-                            ui.label(tr("Frequency"));
-                            ui.add_sized(
-                                [width, 30.],
-                                egui::DragValue::new(&mut b.frequency)
-                                    .range(20..=20000)
-                                    .suffix(" Hz")
-                                    .update_while_editing(false),
-                            );
-                        }
-                        1 => {
-                            ui.label("Q");
-                            ui.add_sized(
-                                [width, 30.],
-                                egui::DragValue::new(&mut q)
-                                    .range(0.3..=15.)
-                                    .speed(0.1)
-                                    .fixed_decimals(1)
-                                    .update_while_editing(false),
-                            );
-                        }
-                        _ => {
-                            ui.label(tr("Gain"));
-                            ui.add_enabled_ui(
-                                !matches!(b.filter, Filter::HighPass | Filter::LowPass),
-                                |ui| {
-                                    ui.add_sized(
-                                        [width, 30.],
-                                        egui::DragValue::new(&mut g)
-                                            .range(-12.0..=12.0)
-                                            .speed(0.1)
-                                            .fixed_decimals(1)
-                                            .suffix(" dB")
-                                            .update_while_editing(false),
-                                    );
-                                },
-                            );
-                        }
-                    }
-                };
-                if ui.available_width() >= 300. {
-                    ui.columns(3, |cols| {
-                        for (i, col) in cols.iter_mut().enumerate() {
-                            fields(col, i);
-                        }
-                    });
-                } else {
-                    for i in 0..3 {
-                        fields(ui, i);
-                    }
-                }
-                b.q = (q * 10.).round() as u8;
-                b.gain = (g * 10.).round() as i8;
-            });
-        });
+    band_editor(ui, id, index, &mut v.bands[index]);
     ui.add_space(8.);
     let effects = [
         (tr("Vocal Bass"), &mut v.bass),
@@ -281,6 +201,113 @@ fn equalizer(ui: &mut Ui, v: &mut Curve, banks: &Presets) {
     ) {
         v.cutoff = choices[i];
     }
+}
+
+// Keep the selected band's filter and numeric controls in a single responsive
+// row. IDs are band-specific so a focused numeric edit cannot migrate to a
+// different band when the graph or selector changes focus.
+fn band_editor(ui: &mut Ui, id: Id, index: usize, b: &mut Band) {
+    egui::Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1., Color32::from_gray(62)))
+        .corner_radius(6)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(12., 8.);
+            ui.push_id(id.with(index), |ui| {
+                let mut q = f64::from(b.q) / 10.;
+                let mut g = f64::from(b.gain) / 10.;
+                let mut field = |ui: &mut Ui, field: usize| {
+                    let width = ui.available_width();
+                    ui.spacing_mut().interact_size.y = 32.;
+                    if field == 0 {
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 28.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                field_switch(ui, &mut b.on, &trf!("Band {0}", index + 1));
+                            },
+                        );
+                        ComboBox::from_id_salt("shape")
+                            .selected_text(tr(b.filter.name()))
+                            .width((width - 24.).max(1.))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for k in Filter::ALL {
+                                    ui.selectable_value(&mut b.filter, k, tr(k.name()));
+                                }
+                            })
+                            .response
+                            .on_hover_text(tr(b.filter.name()));
+                        return;
+                    }
+                    let name = match field {
+                        1 => tr("Frequency"),
+                        2 => "Q",
+                        _ => tr("Gain"),
+                    };
+                    let enabled = b.on
+                        && (field != 3 || !matches!(b.filter, Filter::HighPass | Filter::LowPass));
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 28.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(Label::new(name).truncate()).on_hover_text(name);
+                            },
+                        );
+                        let size = [width, 32.];
+                        match field {
+                            1 => ui.add_sized(
+                                size,
+                                numeric_drag(&mut b.frequency, 20..=20000, |drag| {
+                                    drag.suffix(" Hz").update_while_editing(false)
+                                }),
+                            ),
+                            2 => ui.add_sized(
+                                size,
+                                numeric_drag(&mut q, 0.3..=15., |drag| {
+                                    drag.speed(0.1)
+                                        .fixed_decimals(1)
+                                        .update_while_editing(false)
+                                }),
+                            ),
+                            _ => ui.add_sized(
+                                size,
+                                numeric_drag(&mut g, -12.0..=12.0, |drag| {
+                                    drag.speed(0.1)
+                                        .fixed_decimals(1)
+                                        .suffix(" dB")
+                                        .update_while_editing(false)
+                                }),
+                            ),
+                        };
+                    });
+                };
+                if ui.available_width() >= 660. {
+                    ui.columns(4, |cols| {
+                        for (i, col) in cols.iter_mut().enumerate() {
+                            field(col, i);
+                        }
+                    });
+                } else if ui.available_width() >= 360. {
+                    for row in 0..2 {
+                        ui.columns(2, |cols| {
+                            for (i, col) in cols.iter_mut().enumerate() {
+                                field(col, row * 2 + i);
+                            }
+                        });
+                    }
+                } else {
+                    for i in 0..4 {
+                        field(ui, i);
+                    }
+                }
+                b.q = (q * 10.).round() as u8;
+                b.gain = (g * 10.).round() as i8;
+            });
+        });
 }
 
 // Magnitude preview at a 48 kHz sample rate. Evaluate the prewarped
@@ -366,20 +393,25 @@ fn graph(ui: &mut Ui, c: &mut Curve, index: &mut usize) {
             .map(|p| p.0)
     };
     let hover = response.hover_pos().and_then(nearest);
-    if response.clicked()
-        && let Some(i) = hover
-    {
-        *index = i;
+    let primary = primary_pointer(&response);
+    if response.clicked() && (primary || !response.clicked_by(PointerButton::Primary)) {
+        let selected = if primary {
+            edit_position(&response).and_then(nearest)
+        } else {
+            hover
+        };
+        if let Some(i) = selected {
+            *index = i;
+        }
     }
-    if response.drag_started()
-        && let Some(at) = ui.input(|i| i.pointer.press_origin())
-    {
+    if primary && let Some(at) = edit_press(&response) {
         let chosen = nearest(at);
         ui.data_mut(|d| d.insert_temp(key, chosen));
     }
-    if (response.dragged() || response.drag_stopped())
+    if primary
+        && (response.dragged() || response.drag_stopped())
         && let Some(i) = ui.data_mut(|d| d.get_temp::<Option<usize>>(key)).flatten()
-        && let Some(at) = response.interact_pointer_pos()
+        && let Some(at) = edit_position(&response)
     {
         *index = i;
         let b = &mut c.bands[i];
@@ -431,6 +463,95 @@ fn graph(ui: &mut Ui, c: &mut Curve, index: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_primary_drag_edits_a_mic_level() {
+        crate::ui::test_input::assert_primary_field(2.5, "2.5", |ui, gain| {
+            decimal(ui, "Gain", gain, -12., 12., " dB")
+        });
+    }
+
+    #[test]
+    fn only_primary_drag_moves_a_mic_band() {
+        crate::ui::test_input::assert_primary_drag(
+            Curve::new(Preset::Podcast),
+            8.,
+            vec2(25., 20.),
+            |ui, c| graph(ui, c, &mut 0),
+        );
+    }
+
+    #[test]
+    fn clicking_an_eq_point_selects_the_band_at_release() {
+        use crate::ui::test_input::{drag, frame, handle};
+        let ctx = Context::default();
+        let mut curve = Curve::new(Preset::Podcast);
+        let mut index = curve.bands.len() - 1;
+        let mut draw = |events| frame(&ctx, 540., events, |ui| graph(ui, &mut curve, &mut index));
+        let at = handle(&draw(vec![]), 8.);
+        let [hover, press, moved, release] = drag(at, at, PointerButton::Primary);
+        draw(vec![hover, press]);
+        draw(vec![moved, release, Event::PointerMoved(Pos2::ZERO)]);
+        assert_eq!(index, curve.bands.iter().position(|b| b.on).unwrap());
+        assert_eq!(curve, Curve::new(Preset::Podcast));
+    }
+
+    #[test]
+    fn a_focused_eq_graph_keeps_non_pointer_activation() {
+        use crate::ui::test_input::{activate, frame, handle, key};
+        for keyboard in [true, false] {
+            let ctx = Context::default();
+            let mut curve = Curve::new(Preset::Podcast);
+            let mut index = curve.bands.len() - 1;
+            let mut draw = |events| {
+                let mut id = Id::NULL;
+                let result = frame(&ctx, 540., events, |ui| {
+                    id = ui.id().with("mic-eq-point");
+                    graph(ui, &mut curve, &mut index);
+                });
+                (result, id)
+            };
+            let (result, id) = draw(vec![]);
+            let at = handle(&result, 8.);
+            draw(vec![Event::PointerMoved(at)]);
+            ctx.memory_mut(|m| m.request_focus(id));
+            draw(vec![]);
+            let event = if keyboard {
+                key(Key::Space)
+            } else {
+                activate(id, accesskit::Action::Click)
+            };
+            draw(vec![event]);
+            assert_eq!(
+                index,
+                curve.bands.iter().position(|b| b.on).unwrap(),
+                "keyboard={keyboard}"
+            );
+            assert_eq!(curve, Curve::new(Preset::Podcast));
+        }
+    }
+
+    #[test]
+    fn band_editor_preserves_all_band_values_when_rendered() {
+        for width in [280., 540., 1050.] {
+            let ctx = Context::default();
+            let original = Curve::new(Preset::Podcast);
+            let mut curve = original;
+            for index in 0..curve.bands.len() {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 500.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        band_editor(ui, Id::new("test-eq"), index, &mut curve.bands[index]);
+                    },
+                );
+            }
+            assert_eq!(curve, original);
+        }
+    }
+
     #[test]
     fn band_response_is_in_db_and_centered_on_the_control() {
         let mut b = Curve::new(Preset::Podcast).bands[1];

@@ -19,7 +19,12 @@ fn connect(app: &mut App, pid: u16, arrival: u64) -> Unit {
 }
 
 fn report(app: &App, pid: u16) -> String {
-    app.report_lines(Some(app.catalog_device(pid))).join("\n")
+    app.catalog_report_text(pid)
+}
+
+fn directory(slots: [u8; 7]) -> crate::pairing::Inventory {
+    let mut dock = unsynapsed_engine::simulation::dock(slots);
+    crate::pairing::Inventory::read(&mut dock).unwrap()
 }
 
 fn deliver(app: &mut App, job: Job, reply: Reply) {
@@ -103,6 +108,98 @@ fn inventory_failures_empty_scans_unknowns_and_stopped_workers_are_distinct() {
 }
 
 #[test]
+fn dock_sleep_history_waits_for_the_original_radio_directory_after_wake() {
+    let (mut app, script) = App::scripted(&Context::default());
+    let unit = connect(&mut app, DOCK, 4);
+    app.pid = DOCK;
+    app.online = true;
+    app.snap.slot = 1;
+    app.hardware.paired_routes.insert(DOCK);
+    let directory = directory([2, 1, 0, DONGLE as u8, 0, 255, 255]);
+    let check = unsynapsed_engine::lighting::SleepCheck {
+        slot: 1,
+        pairing: Some(directory),
+        charging: true,
+        zero_levels: Some(3),
+        ..Default::default()
+    };
+    app.hardware.receiver_slots.insert(DOCK, directory);
+    let scan = |ready: bool| {
+        Reply::Products(
+            Ok(Inventory {
+                usb: vec![DOCK],
+                arrivals: [(DOCK, unit)].into(),
+                paired_routes: ready.then_some(DOCK).into_iter().collect(),
+                receiver_slots: ready.then_some((DOCK, directory)).into_iter().collect(),
+                ..Default::default()
+            }),
+            false,
+        )
+    };
+    app.snap.rules.insert(
+        Target::Dock,
+        LightOptions {
+            sleep_off: true,
+            ..Default::default()
+        },
+    );
+    let empty = report(&app, WIRED);
+    assert!(empty.contains("Sleep rules now = mouse off, dock on"));
+    assert!(empty.contains("Suspend check = no verified reading"));
+    assert!(!empty.contains("Mouse before suspend"));
+    app.snap.rules.insert(
+        Target::Mouse,
+        LightOptions {
+            sleep_off: true,
+            ..Default::default()
+        },
+    );
+    script.deliver(None, Reply::DockSleep(Some((unit, check))));
+    app.replies();
+    assert_eq!(app.dock_sleep_report(), Some(check));
+    for delivered_during_gap in [false, true] {
+        script.deliver(None, scan(false));
+        if delivered_during_gap {
+            script.deliver(None, Reply::DockSleep(Some((unit, check))));
+        }
+        app.replies();
+        assert!(app.dock_sleep_report().is_none());
+        script.deliver(None, scan(true));
+        app.replies();
+        assert_eq!(app.dock_sleep_report(), Some(check));
+    }
+    for language in Language::ALL {
+        let text = language.labels(|| report(&app, WIRED));
+        assert!(text.contains("Sleep rules now = mouse on, dock on"));
+        assert!(text.contains("Mouse before suspend = docked or charging, 3 zones"));
+        assert!(!text.contains("synthetic-private-port"));
+        assert!(!text.contains("Suspend check = no verified reading"));
+        assert!(
+            !language
+                .labels(|| report(&app, DOCK))
+                .contains("Sleep rules now")
+        );
+    }
+    // Even a same-path replug while the directory is missing expires it.
+    app.hardware.receiver_slots.clear();
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"synthetic-private-port", 5));
+    app.recheck_device_context();
+    app.hardware.arrivals.insert(DOCK, unit);
+    app.hardware.receiver_slots.insert(DOCK, directory);
+    app.recheck_device_context();
+    assert!(app.dock_sleep_report().is_none());
+    app.remember_dock_sleep(Some((unit, check)));
+    app.hardware.receiver_slots.clear();
+    app.snap.slot = 2;
+    app.recheck_device_context();
+    app.snap.slot = 1;
+    app.hardware.receiver_slots.insert(DOCK, directory);
+    assert!(app.dock_sleep_report().is_none());
+}
+
+#[test]
 fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     let mut app = App::workspace(&Context::default());
     for (pid, connection) in [(WIRED, "USB cable"), (DONGLE, "HyperSpeed receiver")] {
@@ -119,8 +216,12 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     }
     let unit = connect(&mut app, DOCK, 4);
     app.pid = DOCK;
+    app.snap.named_slot.as_mut().unwrap().identity = Some([0xac; 16]);
     app.hardware.paired_routes.insert(DOCK);
     app.page = Screen::Performance;
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, directory([2, 1, 0, DONGLE as u8, 0, 255, 255]));
     assert_eq!(app.report_device(None), Some(Device::Mouse(DOCK)));
     deliver(
         &mut app,
@@ -132,6 +233,89 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     assert!(mouse.contains("Radio 00E8 via Mouse Dock V2 Pro (USB 1532:00F1)"));
     assert!(mouse.contains("Active slot = 2\nOperation = read assignments"));
     assert!(mouse.ends_with("--check-device 00F1"));
+    let reading = unsynapsed_engine::lighting::SleepCheck {
+        slot: 2,
+        identity: Some([0xac; 16]),
+        pairing: app.hardware.receiver_slots.get(&DOCK).copied(),
+        charging: true,
+        zero_levels: Some(3),
+        checked: 2,
+        attempted: 1,
+        confirmed: 1,
+    };
+    app.remember_dock_sleep(Some((unit, reading)));
+    let check = report(&app, WIRED);
+    assert!(check.contains("Mouse before suspend = docked or charging, 3 zones at zero brightness, effects checked 2, attempted 1, confirmed off 1"));
+    assert!(!check.contains("Sensitive"));
+    assert!(!report(&app, DOCK).contains("Mouse before suspend"));
+    let mut incomplete = reading;
+    incomplete.zero_levels = None;
+    app.remember_dock_sleep(Some((unit, incomplete)));
+    let check = report(&app, WIRED);
+    assert!(
+        check.contains(
+            "final brightness unconfirmed, effects checked 2, attempted 1, confirmed off 1"
+        )
+    );
+    assert!(!check.contains("zones at zero brightness"));
+    incomplete.zero_levels = Some(1);
+    app.remember_dock_sleep(Some((unit, incomplete)));
+    assert!(report(&app, WIRED).contains("1 zone at zero brightness"));
+    for identity in [None, Some([0xbd; 16])] {
+        let mut stale = reading;
+        stale.identity = identity;
+        app.remember_dock_sleep(Some((unit, stale)));
+        assert!(!report(&app, WIRED).contains("Mouse before suspend"));
+    }
+    app.remember_dock_sleep(Some((unit, reading)));
+    app.remember_dock_sleep(None);
+    assert!(!report(&app, WIRED).contains("Mouse before suspend"));
+    app.remember_dock_sleep(Some((unit.persistent(), reading)));
+    assert!(!report(&app, WIRED).contains("Mouse before suspend"));
+    app.remember_dock_sleep(Some((unit, reading)));
+    // The sensor may sleep as soon as the mouse touches the charger.
+    // Its radio slot has not moved. Retain the receipt while dormant,
+    // but only show it when the original mouse editor is available.
+    app.hardware.paired_routes.clear();
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, directory([2, 0, 0, DONGLE as u8, 0, 255, 255]));
+    app.online = false;
+    app.recheck_device_context();
+    assert!(app.report.before_sleep.is_some());
+    assert!(app.dock_sleep_report().is_none());
+    app.remember_dock_sleep(Some((unit, reading)));
+    app.hardware.paired_routes.insert(DOCK);
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, reading.pairing.unwrap());
+    app.online = true;
+    app.hardware.plates.insert(DOCK, 12);
+    app.recheck_device_context();
+    assert!(report(&app, WIRED).contains("Mouse before suspend"));
+    assert!(!report(&app, WIRED).contains("Operation = read assignments"));
+
+    // A dormant scan has no plate. Remember the last known value across
+    // that gap, but discard the receipt on a confirmed replacement.
+    app.hardware.plates.remove(&DOCK);
+    app.recheck_device_context();
+    assert!(app.report.before_sleep.is_some());
+    assert!(report(&app, WIRED).contains("Mouse before suspend"));
+    app.hardware.plates.insert(DOCK, 6);
+    app.recheck_device_context();
+    assert!(app.report.before_sleep.is_none());
+
+    app.remember_dock_sleep(Some((unit, reading)));
+    assert!(app.dock_sleep_report().is_some());
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, directory([2, 0, 255, 255, 1, 0, DONGLE as u8]));
+    app.recheck_device_context();
+    assert!(!report(&app, WIRED).contains("Operation = read assignments"));
+    assert!(app.report.before_sleep.is_none());
+    app.remember_dock_sleep(Some((unit, reading)));
+    assert!(app.report.before_sleep.is_none());
+    app.hardware.receiver_slots.clear();
     app.page = Screen::DockLighting;
     assert_eq!(app.report_device(None), Some(Device::Catalog(DOCK)));
     let dock = report(&app, DOCK);
@@ -153,7 +337,7 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     app.hardware.paired_routes.insert(DOCK);
     let dock_edit = Job::Edit(
         DOCK,
-        crate::device::EditTarget::Live(2),
+        crate::device::EditTarget::Dock(2),
         Section::Lights,
         Box::new(Profile {
             target: Target::Dock,
@@ -326,6 +510,72 @@ fn assignment_diagnostics_report_the_checked_step_without_the_error_or_profile()
     assert!(!report(&app, pid).contains("Activation step"));
 }
 #[test]
+fn blade_reports_distinguish_physical_controls_and_read_only_capabilities() {
+    use crate::catalog::system::{Field, Optimizer, panel};
+    use crate::catalog::{Control, Value};
+    let mut app = App::workspace(&Context::default());
+    let pid = 0x02b7;
+    connect(&mut app, pid, 1);
+    let rows = vec![
+        (
+            Control::Effect {
+                tx: 31,
+                zone: 4,
+                mask: 1,
+            },
+            Err("private zone".into()),
+        ),
+        (Control::System(Field::Lid), Err("private lid".into())),
+        (
+            Control::Laptop(panel::Field::Resolution),
+            Ok(Value::Laptop(panel::Setting::SingleResolution)),
+        ),
+        (
+            Control::System(Field::Charge),
+            Ok(Value::Optimizer(Optimizer {
+                enabled: true,
+                limit: 75,
+                full: None,
+                battery_warning: true,
+            })),
+        ),
+    ];
+    deliver(
+        &mut app,
+        Job::Inspect(pid),
+        Reply::Controls(pid, Ok(rows.clone())),
+    );
+    let text = report(&app, pid);
+    for line in [
+        "First unavailable control = Chroma logo effect",
+        "Also unavailable = Lid logo effect",
+        "Native display = single mode",
+        "Charge limit = read only, one-time override unavailable",
+        "Controls read = 2/4",
+    ] {
+        assert!(text.lines().any(|s| s == line), "{text}");
+    }
+    assert!(!text.contains("private") && !text.contains("75%") && !text.contains("compatibility"));
+    deliver(
+        &mut app,
+        Job::Inspect(pid),
+        Reply::Controls(pid, Ok(rows[3..].to_vec())),
+    );
+    let text = report(&app, pid);
+    assert!(text.contains("Result = partial read"));
+    assert!(!text.contains("Native display"));
+    let other = 0x025c;
+    connect(&mut app, other, 2);
+    deliver(
+        &mut app,
+        Job::Inspect(other),
+        Reply::Controls(other, Ok(rows)),
+    );
+    let text = report(&app, other);
+    assert!(!text.contains("Native display") && !text.contains("Charge limit"));
+}
+
+#[test]
 fn a_matching_request_can_share_only_a_typed_device_status_and_control_name() {
     let mut app = App::workspace(&Context::default());
     let pid = 0x025c;
@@ -426,10 +676,12 @@ fn dedicated_switch_must_reach_the_verified_slot_and_private_fields_never_leave_
     app.snap.slot = 1;
     let target = Slot::named(3, "private-firmware-label");
     let job = Job::Switch(Switch {
+        overlay: None,
         pid: WIRED,
         target: target.clone(),
         from: app.snap.active_key(),
         mouse: true,
+        temporary: false,
         resume_only: false,
         rule: None,
     });
@@ -449,6 +701,7 @@ fn dedicated_switch_must_reach_the_verified_slot_and_private_fields_never_leave_
         write: None,
         status: None,
         reply: Reply::Switched(Ok(Switched {
+            overlay: None,
             selected: target.clone(),
             previous: app.snap.active_key().unwrap(),
             active: Active::Mouse(Box::new(after.clone())),
@@ -911,6 +1164,50 @@ fn dedicated_help_opens_the_right_preview_even_after_a_long_private_error() {
 }
 
 #[test]
+fn failed_receiver_eq_includes_only_the_operation_and_verified_recovery() {
+    use crate::catalog::{
+        Change, Control, Value, WriteEvidence,
+        bands::order::{Edit, Step},
+    };
+    let pid = 0x057a;
+    let mut app = App::workspace(&Context::default());
+    connect(&mut app, pid, 9);
+    let change = Change {
+        pid,
+        control: Control::PlaybackEq,
+        previous: Value::StoreEq(Edit::Activate(1)),
+        next: Value::StoreEq(Edit::Curve([-3; 10])),
+    };
+    app.prepare_report(&Job::Change(change));
+    let event = Delivery {
+        completed: None,
+        status: None,
+        write: Some(WriteEvidence::Equalizer {
+            step: Step::Commit,
+            recovered: true,
+        }),
+        reply: Reply::RefreshedAfterError(
+            pid,
+            vec![(Control::PlaybackEq, Ok(change.previous))],
+            "private EQ step = misleading".into(),
+        ),
+    };
+    let completed = app.report_reply(&event).unwrap();
+    app.record_report(completed);
+    let text = report(&app, pid);
+    assert!(
+        text.contains("Operation = Edit EQ bands\nControl = Audio Equalizer"),
+        "{text}"
+    );
+    assert!(text.contains("EQ step = finish update\nPrevious EQ table = verified"));
+    assert!(!text.contains("private") && !text.contains("misleading") && !text.contains("-3"));
+    assert_eq!(
+        app.failed_edit_label(pid, change.control),
+        "Unconfirmed Audio Equalizer edit. Previous EQ table verified."
+    );
+}
+
+#[test]
 fn a_partial_headset_recovery_distinguishes_the_change_from_the_failed_read() {
     use crate::catalog::{Change, Control, Value};
     let pid = 0x0567;
@@ -952,9 +1249,7 @@ fn clipboard_distinguishes_write_progress_without_exposing_requested_or_actual_v
     use crate::catalog::WriteEvidence;
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::workspace(&ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&ctx);
     app.test_desktop(&dir);
     let pid = 0x0228;
     connect(&mut app, pid, 91);
@@ -1312,9 +1607,7 @@ fn turn_transitions_have_a_verified_slot_and_ordinary_buttons_stay_live() {
         let dir = tempfile::tempdir().unwrap();
         unsynapsed_engine::simulation::with_library_root(dir.path(), || {
             let ctx = context();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.test_desktop(&dir);
             let unit = Unit::new(master, b"private receiver", 15);
             let mut inventory = Inventory {

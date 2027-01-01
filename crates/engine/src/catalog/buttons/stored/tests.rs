@@ -5,9 +5,14 @@ use std::{cell::RefCell, rc::Rc};
 const MOUSE_PID: u16 = 0xa7;
 const KEYBOARD_PID: u16 = 0x257;
 type AlterRead = fn(usize, &mut [u8; 90]);
+type AlterMacro = fn(&mut State, &mut [u8; 90]);
 
 #[derive(Default)]
 struct State {
+    flash: Option<Link>,
+    macro_reads: usize,
+    on_macro_read: Option<AlterMacro>,
+    inventories: usize,
     actions: BTreeMap<[u8; 3], [u8; 7]>,
     writes: Vec<[u8; 10]>,
     reads: Vec<(u8, [u8; 3])>,
@@ -33,16 +38,37 @@ impl Transport for Device {
     }
     fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
         let mut state = self.state.borrow_mut();
+        if cmd[6] == 6 {
+            assert_eq!(cmd[1], spec(self.pid).unwrap().tx);
+            let flash = state.flash.as_mut().expect("Unexpected macro access");
+            flash.io.send(cmd)?;
+            self.reply = flash.io.recv()?;
+            if cmd[7] == 0x89 {
+                state.macro_reads += 1;
+                if let Some(alter) = state.on_macro_read {
+                    alter(&mut state, &mut self.reply);
+                    self.reply[88] = self.reply[2..88].iter().fold(0, |a, b| a ^ b);
+                }
+            }
+            return Ok(());
+        }
         self.reply = *cmd;
         self.reply[0] = 2;
         if matches!(
             self.pid,
-            TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8
+            0x60 | TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3
         ) && cmd[6] != 2
         {
             match (cmd[1], cmd[5], cmd[6], cmd[7]) {
                 (tx, 4, 0, 0x87) => {
-                    assert_eq!(tx, if self.pid == TRINITY { 0xff } else { 0x1f });
+                    assert_eq!(
+                        tx,
+                        match self.pid {
+                            0x60 => 0x3f,
+                            TRINITY => 0xff,
+                            _ => 0x1f,
+                        }
+                    );
                     self.reply[8..12].copy_from_slice(&[1, 2, 3, 4]);
                 }
                 (tx, 2, 0, 0x84) => assert_eq!(tx, spec(self.pid).unwrap().tx),
@@ -56,7 +82,10 @@ impl Transport for Device {
             assert_eq!(cmd[6], 2);
             if cmd[7] == 0x8c
                 && (matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8)
-                    || (matches!((self.pid, cmd[8]), (0x96, 1) | (0x99, 0)) && state.via.is_none()))
+                    || (matches!(
+                        (self.pid, cmd[8]),
+                        (0x60, 1..=5) | (0x96, 1) | (0x99, 0) | (0xe3, 1..=5)
+                    ) && state.via.is_none()))
             {
                 assert!(cmd[1] < 31);
             } else {
@@ -64,9 +93,14 @@ impl Transport for Device {
             }
         }
         if cmd[6] == 2 && cmd[7] == 0x84 {
+            state.inventories += 1;
             assert_eq!(cmd[5], 80);
             match self.pid {
+                0x60 => {
+                    self.reply[8..21].copy_from_slice(&[12, 1, 2, 3, 4, 5, 6, 7, 11, 12, 14, 9, 10])
+                }
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
+                0xe2 | 0xe3 => self.reply[8..12].copy_from_slice(&[3, 1, 3, 14]),
                 0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
                 0x96 | MOUSE_PID | 0xa8 => {
                     let mut ids = if self.pid == 0x96 {
@@ -82,7 +116,8 @@ impl Transport for Device {
             }
         } else if cmd[6] == 2 {
             let expected = match self.pid {
-                TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xa4c => 0x0c,
+                0x60 | TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3
+                | 0xa4c => 0x0c,
                 0x266 => 0x12,
                 _ => 0x0d,
             };
@@ -205,6 +240,104 @@ fn fixed_mode(_: usize, reply: &mut [u8; 90]) {
         2 => reply[10] = 0,
         _ => (),
     }
+}
+
+#[test]
+fn basilisk_v4_receiver_checks_both_actions_before_writing_the_profile_button() -> Result<()> {
+    // #17 reported [1, 14, 1] -> [1, 14, 0] on the 00E3 receiver.
+    // The actions are simulated. Retain the requested layers, not the echo.
+    let (mut link, state) = device(0xe3);
+    let normal = [2, 2, 0, 4, 0, 0, 0];
+    let shifted = [2, 2, 0, 5, 0, 0, 0];
+    {
+        let mut st = state.borrow_mut();
+        st.alter_read = Some(|_, b| {
+            if b[9] == 14 {
+                b[10] = 0
+            }
+        });
+        st.actions.insert([1, 14, 0], normal);
+        st.actions.insert([1, 14, 1], shifted);
+        st.last_write_mode = true;
+    }
+    let key = "DKM_SB_01";
+    let mut layers = Layers::default();
+    layers[1] = edit(key, ActionKind::Shortcut, 6)[0].clone();
+    let plan = review_stored(&mut link, 0x1f, 1, &layers)?;
+    assert!(state.borrow().writes.is_empty());
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    let buttons = snapshot_keys(&mut link, 1, &mut vec![])?;
+    assert_eq!(buttons[0][key].binding.value, 4);
+    assert_eq!(buttons[1][key].binding.value, 6);
+    let st = state.borrow();
+    assert_eq!(st.actions[&[1, 14, 0]], normal);
+    assert_eq!(st.writes, [[1, 14, 1, 2, 2, 0, 6, 0, 0, 0]]);
+    assert!(st.reads.iter().all(|(tx, a)| *tx < 31 && a[0] == 1));
+    Ok(())
+}
+
+#[test]
+fn basilisk_v4_receiver_rechecks_evidence_in_the_same_saved_bank() -> Result<()> {
+    let (mut link, state) = device(0xe3);
+    let edit = edit("DKM_SB_01", ActionKind::Shortcut, 6);
+    let click = [1, 1, 3, 0, 0, 0, 0];
+    let alternate = [2, 2, 0, 5, 0, 0, 0];
+    {
+        let mut st = state.borrow_mut();
+        st.alter_read = Some(|_, b| b[10] = 0);
+        st.actions.insert([1, 14, 0], click);
+        st.actions.insert([1, 14, 1], click);
+        st.actions.insert([1, 3, 0], click);
+        st.actions.insert([1, 3, 1], click);
+        st.actions.insert([2, 3, 0], click);
+        st.actions.insert([2, 3, 1], alternate);
+    }
+    assert!(review_stored(&mut link, 0x1f, 1, &edit).is_err());
+    state.borrow_mut().actions.insert([1, 3, 1], alternate);
+    let plan = review_stored(&mut link, 0x1f, 1, &edit)?;
+    state.borrow_mut().actions.insert([1, 3, 1], click);
+    assert!(
+        plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(state.borrow().writes.is_empty());
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    Ok(())
+}
+
+#[test]
+fn basilisk_v4_button_check_reports_only_the_selectors() {
+    let (link, state) = device(0xe3);
+    let mut st = state.borrow_mut();
+    st.alter_read = Some(|_, b| b[10] = 0);
+    st.actions.insert([1, 14, 0], [2, 2, 0, 212, 0, 0, 0]);
+    st.actions.insert([1, 14, 1], [1, 1, 3, 0, 0, 0, 0]);
+    drop(st);
+    let session = crate::catalog::Session::from_controls(link, vec![], Some(1));
+    let text = session.button_layer_diagnostic().unwrap();
+    assert!(
+        text.contains("[1, 14, 1] verified pair (fixed mode)"),
+        "{text}"
+    );
+    assert!(!text.contains("212"));
+    assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn basilisk_v4_receiver_does_not_relax_live_wired_or_relayed_reads() -> Result<()> {
+    for (pid, slot, via) in [(0xe3, 0, None), (0xe2, 1, None), (0xe3, 1, Some(0xf1))] {
+        let (mut link, state) = device(pid);
+        let route = Route::new(&PRODUCTS[&pid], *spec(pid).unwrap())?;
+        let mut st = state.borrow_mut();
+        st.via = via;
+        st.alter_read = Some(|_, b| b[10] = 0);
+        st.actions.insert([slot, 14, 0], [2, 2, 0, 4, 0, 0, 0]);
+        st.actions.insert([slot, 14, 1], [2, 2, 0, 5, 0, 0, 0]);
+        drop(st);
+        assert!(route.layers(&mut link, slot, 14).is_err());
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
@@ -639,6 +772,49 @@ fn edit(key: &str, kind: ActionKind, value: u16) -> Layers {
 }
 
 #[test]
+fn controller_outputs_use_the_keypads_key_report_and_preserve_both_layers() -> Result<()> {
+    let pid = crate::catalog::onboard::joystick::PID;
+    let (mut link, state) = device(pid);
+    let p = &PRODUCTS[&pid];
+    let mut layers = edit("KEY_A", ActionKind::Controller, 32);
+    layers[1] = edit("KEY_A", ActionKind::Controller, 134)[0].clone();
+    let plan = review_stored(&mut link, 0, 3, &layers)?;
+    assert!(state.borrow().writes.is_empty());
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    assert_eq!(
+        state.borrow().writes,
+        [
+            [3, 31, 0, 16, 1, 32, 0, 0, 0, 0],
+            [3, 31, 1, 16, 1, 134, 0, 0, 0, 0],
+        ]
+    );
+    let exported = snapshot_keys(&mut link, 3, &mut vec![])?;
+    for i in 0..=1 {
+        assert_eq!(exported[i]["KEY_A"], layers[i]["KEY_A"]);
+    }
+    let outputs: Vec<_> = crate::bindings::input::CONTROLLER
+        .iter()
+        .filter_map(|&(id, _)| crate::product::defaults::controller_name(p, id).map(|_| id))
+        .collect();
+    assert_eq!(outputs.len(), 24);
+    for id in outputs {
+        validate_stored(pid, &edit("KEY_A", ActionKind::Controller, id))?;
+    }
+    for (model, key, output) in [
+        (pid, "KEY_A", 16),
+        (pid, "KEY_A", 58),
+        (pid, "KEY_A", 59),
+        (pid, "KEY_ID_RIGHT_STICK_BTN", 32),
+        (pid, "DKM_KEYPAD_103", 32),
+        (0x02cf, "KEY_A", 32),
+        (0x0244, "KEY_A", 32),
+    ] {
+        assert!(validate_stored(model, &edit(key, ActionKind::Controller, output)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_desktop_macro_cannot_be_written_as_an_onboard_macro() {
     for pid in [0xc0, 0xc1] {
         let layers = edit("Button4", ActionKind::MacroRepeat, 0);
@@ -801,7 +977,14 @@ fn reserves_live_and_stored_references_and_resolves_local_names() {
             .is_err()
     );
     assert!(state.borrow().writes.is_empty());
-    let resolved = BTreeMap::from([("Example".to_owned(), 0x102)]);
+    let seq = crate::bindings::Sequence {
+        name: "Example".into(),
+        steps: vec![crate::bindings::Step::Down(4), crate::bindings::Step::Up(4)],
+    };
+    state.borrow_mut().flash = Some(crate::simulation::mock(false));
+    let (bytes, count) = seq.encode_and_count().unwrap();
+    let stamp = link.upload_into(0x102, &seq, &bytes, count).unwrap();
+    let resolved = BTreeMap::from([(seq.name, ResolvedMacro { id: 0x102, stamp })]);
     plan.commit(&mut link, &resolved, |_| Ok(())).unwrap();
     assert_eq!(
         state.borrow().writes,
@@ -970,6 +1153,81 @@ fn v2_fixed_mode_requires_a_different_switch_in_this_bank() -> Result<()> {
         assert_eq!(state.writes.len(), 2);
         assert!(state.writes.iter().all(|row| row[..3] == [0, 65, 1]));
         assert!(state.reads.iter().all(|(tx, a)| *tx < 31 && a[0] == 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stored_macro_must_survive_the_fixed_selector_proof() -> Result<()> {
+    use crate::bindings::{Sequence, Step};
+    let seq = Sequence {
+        name: "Example".into(),
+        steps: vec![Step::Down(4), Step::Up(4)],
+    };
+    let (bytes, count) = seq.encode_and_count()?;
+    let layers = edit("side-3-KEY_2", ActionKind::MacroRepeat, 0);
+    let action = [3, 3, 0, 1, 1, 0, 0];
+    let shortcut = [2, 2, 0, 4, 0, 0, 0];
+    for fixed in [false, true] {
+        // The original or projected pair can need a witness, even on a no-op.
+        for (current, other) in [(shortcut, shortcut), (shortcut, action), (action, action)] {
+            for fault in ["none", "macro", "sibling"] {
+                let (mut link, state) = device(MOUSE_PID);
+                {
+                    let mut s = state.borrow_mut();
+                    s.flash = Some(crate::simulation::mock(false));
+                    s.alter_read = fixed.then_some(zero_mode);
+                    s.actions.insert([2, 64, 1], shortcut);
+                    s.actions.insert([2, 65, 0], current);
+                    s.actions.insert([2, 65, 1], other);
+                }
+                let stamp = link.upload_into(1, &seq, &bytes, count)?;
+                let resolved = BTreeMap::from([(seq.name.clone(), ResolvedMacro { id: 1, stamp })]);
+                let plan = review_stored(&mut link, 0x1f, 2, &layers)?;
+                {
+                    let mut s = state.borrow_mut();
+                    s.reads.clear();
+                    s.macro_reads = 0;
+                    s.inventories = 0;
+                    s.on_macro_read = match fault {
+                        "macro" => Some(|s, reply| {
+                            if s.reads.iter().any(|(_, address)| address[1] == 64) {
+                                // Same ID, metadata and length. Only the events changed.
+                                reply[15..19].copy_from_slice(&[1, 5, 2, 5]);
+                            }
+                        }),
+                        "sibling" => Some(|s, _| {
+                            s.actions.insert([2, 65, 1], [0; 7]);
+                        }),
+                        _ => None,
+                    };
+                }
+                let result = plan.commit(&mut link, &resolved, |_| Ok(()));
+                let s = state.borrow();
+                let blocked = fault == "sibling" || (fixed && fault == "macro");
+                assert_eq!(
+                    result.is_err(),
+                    blocked,
+                    "{fixed} {current:?} {other:?} {fault}"
+                );
+                assert_eq!(s.macro_reads, 1);
+                if blocked || current == action {
+                    assert!(s.writes.is_empty());
+                } else {
+                    assert_eq!(s.writes, [[2, 65, 0, 3, 3, 0, 1, 1, 0, 0]]);
+                }
+                if fault == "none" {
+                    let counts = match (fixed, current == action, other == action) {
+                        (false, true, _) => (4, 1),
+                        (false, false, _) => (8, 1),
+                        (true, true, _) => (30, 4),
+                        (true, false, false) => (37, 4),
+                        (true, false, true) => (53, 6),
+                    };
+                    assert_eq!((s.reads.len(), s.inventories), counts);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1289,4 +1547,106 @@ fn v2_diagnostic_identifies_the_replayed_layer_without_printing_keys() {
     assert!(line.contains("verified pair (fixed mode)") && line.contains("other layer repeated"));
     assert!(!summary.contains("117"));
     assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn lancehead_diagnostic_uses_the_mouse_firmware_route_and_the_stored_profile_route() {
+    let (link, state) = device(0x60);
+    let dpi = PRODUCTS[&link.pid].controls.iter().find_map(|control| {
+        if let crate::catalog::Control::Dpi { tx, .. } = control {
+            Some(*tx)
+        } else {
+            None
+        }
+    });
+    assert_eq!(dpi, Some(0x3f));
+    state.borrow_mut().via = Some(crate::model::DOCK);
+    assert!(!selectors::bank_proof(&link, 1));
+    state.borrow_mut().via = None;
+    assert!(selectors::bank_proof(&link, 1));
+    assert!(selectors::bank_proof(&link, 5));
+    assert!(!selectors::bank_proof(&link, 6));
+    assert!(!selectors::bank_proof(&link, 0));
+    assert_ne!(spec(link.pid).unwrap().tx, 0x3f);
+    state.borrow_mut().alter_read = Some(fixed_mode);
+    state
+        .borrow_mut()
+        .actions
+        .insert([1, 14, 1], [2, 2, 0, 112, 0, 0, 0]);
+    let summary = crate::catalog::Session::from_controls(link, vec![], Some(1))
+        .button_layer_diagnostic()
+        .unwrap();
+    assert!(
+        summary.contains("[1, 14, 1] verified pair (fixed mode)"),
+        "{summary}"
+    );
+    assert!(!summary.contains("112"));
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn lancehead_te_accepts_per_switch_fixed_layer_echoes_and_commits_cleanly() -> Result<()> {
+    let (mut link, state) = device(0x60);
+    {
+        let mut st = state.borrow_mut();
+        st.last_write_mode = true;
+        for id in [1u8, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12] {
+            let act = [1, 1, id, 0, 0, 0, 0];
+            st.actions.insert([1, id, 0], act);
+            st.actions.insert([1, id, 1], act);
+        }
+        st.actions.insert([1, 14, 0], [7, 1, 1, 0, 0, 0, 0]);
+        st.actions.insert([1, 14, 1], [0; 7]);
+        st.alter_read = Some(|_, reply| reply[10] = u8::from(reply[9] != 14));
+    }
+    let mut layers = Layers::default();
+    layers[0].insert(
+        "Button4".into(),
+        Assignment {
+            binding: Binding {
+                kind: ActionKind::Media,
+                value: 0xea,
+                ..Default::default()
+            },
+            name: None,
+        },
+    );
+    let mut skipped = vec![];
+    let plan = review_profile(&mut link, 0, 1, &layers, Some(&mut skipped))?;
+    assert!(skipped.is_empty() && plan.len() == 1);
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    assert_eq!(state.borrow().writes.len(), 1);
+    assert_eq!(
+        state.borrow().actions[&[1, 4, 0]],
+        [10, 2, 0, 0xea, 0, 0, 0]
+    );
+    assert_eq!(state.borrow().actions[&[1, 4, 1]], [1, 1, 4, 0, 0, 0, 0]);
+
+    // Without a distinct witness in the bank, review skips the unproven button with zero writes.
+    let mut st = state.borrow_mut();
+    st.writes.clear();
+    st.actions.insert([1, 4, 0], [1, 1, 4, 0, 0, 0, 0]);
+    st.actions.insert([1, 14, 1], [7, 1, 1, 0, 0, 0, 0]);
+    drop(st);
+    let empty = review_profile(&mut link, 0, 1, &layers, Some(&mut skipped))?;
+    assert_eq!((empty.len(), skipped.len()), (0, 1));
+
+    // Only slot 2 has distinct actions on the underside switch. Verify it
+    // first so the second lookup exercises the read-only cache boundary.
+    state
+        .borrow_mut()
+        .actions
+        .insert([2, 14, 0], [7, 1, 1, 0, 0, 0, 0]);
+    let mut bank = selectors::BankCheck::default();
+    assert!(bank.verified(plan.route, &mut link, 2, 4)?.is_some());
+    state.borrow_mut().reads.clear();
+    assert!(bank.verified(plan.route, &mut link, 1, 4)?.is_none());
+    assert!(
+        plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
 }

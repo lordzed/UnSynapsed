@@ -107,8 +107,8 @@ pub fn valid_silence_timeout(pid: u16, seconds: u16) -> bool {
 }
 
 pub fn short_timeouts(pid: u16) -> bool {
-    // Pro Click V2 Vertical and Pro Click V2, wired and receiver.
-    matches!(pid, 0xc7 | 0xc8 | 0xd0 | 0xd1)
+    // Pro Click V2 Vertical and Pro Click V2 on cable, receiver and Bluetooth.
+    matches!(pid, 0xc7..=0xc9 | 0xd0..=0xd2)
 }
 
 /// The product middleware's isBattery.yes.alwaysReadPowerSavingFromDevice
@@ -184,11 +184,16 @@ pub(super) fn read_timeout(l: &mut Link, tx: u8) -> Result<Value> {
         && PRODUCTS
             .get(&l.pid)
             .is_some_and(|p| p.controls.contains(&Control::Sleep(BASE)));
+    // A Naga Epic Chroma on its 003F dock returned 2A 30 (10,800 s).
+    // Only display this out-of-range value after an identical second GET.
+    // It is not a supported SET or an eligible profile value.
+    let epic_idle = matches!(l.pid, 0x003e | 0x003f) && seconds == 10_800;
+    let writable = valid_timeout(l.pid, seconds);
     ensure!(
-        valid_timeout(l.pid, seconds) || (legacy && (60..=900).contains(&seconds)),
+        writable || (legacy && ((60..=900).contains(&seconds) || epic_idle)),
         "Unsupported sleep timer (07/83 · {seconds} s)"
     );
-    if !padding.is_empty() || !valid_timeout(l.pid, seconds) {
+    if !padding.is_empty() || !writable {
         ensure!(
             legacy && padding.iter().all(|&b| b == 0) && l.request(tx, 7, 0x83, 2, &[])? == data,
             "Unsupported sleep timer (07/83 · {} B)",
@@ -217,6 +222,23 @@ pub fn sleep_seconds(pid: u16, n: u16) -> Option<u16> {
 /// and 214/763.9b8932186d89b6a981bb.js.
 pub(super) fn threshold_transactions(link: &Link, tx: u8) -> Result<(u8, u8)> {
     if let Some((receiver, _)) = link.io.paired_receiver() {
+        if let Some([mouse, _]) = crate::pairing::fixed_children(receiver) {
+            ensure!(link.pid == mouse && tx == 0, "Unsupported connection");
+            return Ok((tx, tx));
+        }
+        if crate::pairing::original::host(receiver)
+            && crate::pairing::supports(receiver, link.pid)
+            && PRODUCTS
+                .get(&link.pid)
+                .is_some_and(|p| p.controls.contains(&Control::Threshold(tx)))
+        {
+            let tx = if crate::pairing::keyboard(link.pid) {
+                0x9f
+            } else {
+                MOUSE
+            };
+            return Ok((tx, tx));
+        }
         ensure!(
             crate::pairing::supports(receiver, link.pid)
                 && PRODUCTS
@@ -373,10 +395,19 @@ pub(super) fn check_threshold_rate(link: &mut Link, readings: &[(Control, Value)
     Ok(())
 }
 
+// Synapse 2, Naga Epic Chroma, ManagePower.xml (SLIDER_POWER_FLASHSCROLL).
+// This is a scroll-wheel warning, not a low-power operating mode.
+pub fn wheel_warning(pid: u16) -> bool {
+    matches!(pid, 0x003e | 0x003f)
+}
+
 /// Get the profile's percentage grid. A range in the settings registry does
 /// not itself enable hardware access. Devices with no documented grid retain
 /// the original limited raw-byte control.
 pub fn threshold_grid(pid: u16) -> Option<(u8, u8, u8)> {
+    if wheel_warning(pid) {
+        return Some((5, 25, 5));
+    }
     let model = PRODUCTS.get(&pid)?.model;
     let field = crate::panels::for_tab(model, "Power")
         .iter()
@@ -397,24 +428,43 @@ pub fn threshold_raw(pid: u16, n: u16) -> Option<u8> {
     if !(min..=max).contains(&level) || !(level - min).is_multiple_of(step) {
         return None;
     }
-    Some((n * 255).div_ceil(100) as u8)
+    // Legacy counter endpoints are 0x0C (5%) and 0x3F (25%).
+    // See razer_chroma_misc_set_low_battery_threshold in OpenRazer.
+    let scaled = n * 255;
+    Some(if wheel_warning(pid) {
+        scaled / 100
+    } else {
+        scaled.div_ceil(100)
+    } as u8)
 }
 
 pub fn threshold_percent(raw: u8) -> u8 {
     (u16::from(raw) * 100 / 255) as u8
 }
 
+pub fn threshold_percent_for(pid: u16, raw: u8) -> u8 {
+    if wheel_warning(pid) {
+        // A legacy byte is truncated on SET. Report the closest percent,
+        // including values between the original five slider stops.
+        ((u16::from(raw) * 100 + 127) / 255) as u8
+    } else {
+        threshold_percent(raw)
+    }
+}
+
 pub fn readable_threshold(pid: u16, raw: u8) -> bool {
     match threshold_grid(pid) {
         Some((3, 10, 1)) => (7..=26).contains(&raw),
+        Some((5, 25, 5)) | None => (12..=63).contains(&raw),
         // Accept pre-migration firmware values (5% was sometimes written as 12).
         Some(_) => raw >= 12,
-        None => (12..=63).contains(&raw),
     }
 }
 
 pub fn writable_threshold(pid: u16, raw: u8) -> bool {
-    if threshold_grid(pid).is_none() {
+    // Retain valid older profiles verbatim. Switching profiles must not
+    // silently round an existing device value to a different slider stop.
+    if wheel_warning(pid) || threshold_grid(pid).is_none() {
         return readable_threshold(pid, raw);
     }
     threshold_raw(pid, threshold_percent(raw).into()) == Some(raw)
@@ -839,6 +889,48 @@ mod tests {
     }
 
     #[test]
+    fn epic_chroma_flash_warning_uses_the_original_five_stops() -> Result<()> {
+        for pid in [0x003e, 0x003f] {
+            assert_eq!(threshold_grid(pid), Some((5, 25, 5)));
+            assert!(!short_timeouts(pid));
+            assert!(valid_timeout(pid, 60) && valid_timeout(pid, 900));
+            assert!(!valid_timeout(pid, 10_800));
+            let c = Control::Threshold(BASE);
+            assert!(PRODUCTS[&pid].controls.contains(&c));
+            for (percent, raw) in [(5, 12), (10, 25), (15, 38), (20, 51), (25, 63)] {
+                assert_eq!(threshold_raw(pid, percent), Some(raw));
+                let mouse = Mouse {
+                    raw: 13,
+                    ..Default::default()
+                };
+                let packets = mouse.packets.clone();
+                c.change(
+                    &mut mouse.link(pid),
+                    Value::Threshold(13),
+                    Value::Threshold(raw),
+                )?;
+                assert_eq!(
+                    &*packets.borrow(),
+                    &[[BASE, 0x81, 0], [BASE, 1, raw], [BASE, 0x81, 0]]
+                );
+            }
+            for n in [4, 9, 24, 26, 100, 256] {
+                assert_eq!(threshold_raw(pid, n), None);
+            }
+            // Preserve off-grid bytes saved by the older editor. Never
+            // expand the legacy firmware limits to the modern 100% range.
+            for raw in 0..=255 {
+                assert_eq!(readable_threshold(pid, raw), (12..=63).contains(&raw));
+                assert_eq!(
+                    saved_threshold(pid, raw),
+                    (12..=63).contains(&raw).then_some(raw)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn all_registered_threshold_grids_round_trip() {
         for p in PRODUCTS.values() {
             let Some((min, max, step)) = threshold_grid(p.pid) else {
@@ -848,7 +940,7 @@ mod tests {
                 let raw = threshold_raw(p.pid, n.into());
                 if (n - min).is_multiple_of(step) {
                     let raw = raw.unwrap();
-                    assert_eq!(threshold_percent(raw), n);
+                    assert_eq!(threshold_percent_for(p.pid, raw), n);
                     assert!(readable_threshold(p.pid, raw));
                     assert!(writable_threshold(p.pid, raw));
                 } else {
@@ -910,6 +1002,48 @@ mod tests {
                 assert!(sleep.change(&mut l, exact, Value::Sleep(60)).is_err());
                 assert!(writes.borrow().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn epic_long_idle_report_requires_a_stable_read_and_is_never_a_write_choice() {
+        let sleep = Control::Sleep(BASE);
+        let long = Value::Sleep(10_800);
+        let report = vec![0x2a, 0x30];
+        for pid in [0x3e, 0x3f] {
+            let mouse = Mouse {
+                timers: [
+                    report.clone(),
+                    report.clone(),
+                    report.clone(),
+                    report.clone(),
+                    vec![3, 132],
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            let mut link = mouse.link(pid);
+            assert_eq!(sleep.read(&mut link).unwrap(), long);
+            assert!(packets.borrow().is_empty());
+            assert!(!valid_timeout(pid, 10_800));
+            assert!(!crate::catalog::saved::compatible(pid, long, long, sleep));
+            sleep.change(&mut link, long, Value::Sleep(900)).unwrap();
+            assert_eq!(packets.take(), [[3, 3, 132]]);
+        }
+        for (pid, receiver, reply) in [
+            (0x3f, None, vec![0x2a, 0x31]),
+            (0x3f, Some(HYPERPOLLING), report.clone()),
+            (0x86, None, report.clone()),
+        ] {
+            let mouse = Mouse {
+                timers: [report.clone(), reply].into(),
+                receiver,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            assert!(sleep.read(&mut mouse.link(pid)).is_err());
+            assert!(packets.borrow().is_empty());
         }
     }
 

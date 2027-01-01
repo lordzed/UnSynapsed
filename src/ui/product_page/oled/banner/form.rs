@@ -184,7 +184,9 @@ impl Panel {
                         ui.label(tr("Reading installed fonts…"));
                     }
                 });
-            ui.add(DragValue::new(&mut f.size).range(8..=50).suffix(" px"));
+            ui.add(numeric_drag(&mut f.size, 8..=50, |field| {
+                field.suffix(" px")
+            }));
             ui.toggle_value(&mut f.style.bold, RichText::new(tr("Bold")).strong());
             ui.toggle_value(&mut f.style.italic, RichText::new(tr("Italic")).italics());
             ui.toggle_value(
@@ -192,15 +194,13 @@ impl Panel {
                 RichText::new(tr("Underline")).underline(),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Scroll"));
-            for (i, d) in [tr("Left"), tr("Right"), tr("Up"), tr("Down")]
-                .into_iter()
-                .enumerate()
-            {
-                ui.selectable_value(&mut self.settings.layout.direction, i as u8, d);
-            }
-        });
+        ui.label(tr("Scroll"));
+        preset_choices(
+            ui,
+            &mut self.settings.layout.direction,
+            &[0, 1, 2, 3],
+            |i| tr(["Left", "Right", "Up", "Down"][usize::from(i)]).into(),
+        );
         before != self.settings || edited
     }
     pub(in crate::ui::product_page::oled) fn show(

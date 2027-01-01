@@ -9,6 +9,27 @@ use crate::catalog::{
 };
 use crate::studio::Output;
 use crate::ui::preset::Editor;
+mod controller_led;
+
+mod still;
+pub(in crate::ui) use still::draw_still;
+
+/// Adapt the existing dedicated Light to the shared catalog Brightness body.
+/// Keep the remembered percentage even while disabled.
+pub(in crate::ui) fn profile_brightness(ui: &mut Ui, light: &mut Light, zero_default: Option<i32>) {
+    let mut on = !light.disabled;
+    if zero_default.is_some() {
+        on = light.brightness() != 0;
+    }
+    let mut level = i32::from(light.level);
+    let (toggled, changed) = brightness_fields(ui, &mut on, &mut level, zero_default);
+    if toggled {
+        light.disabled = !on;
+    }
+    if toggled || changed {
+        light.level = level as u8;
+    }
+}
 
 fn battery_effect(pid: u16, choice: Option<&Preference>) -> bool {
     dock::supported(pid)
@@ -21,16 +42,99 @@ fn effects(label: &str) -> String {
     key("Lighting", "Effects", label)
 }
 
-pub(super) fn combined(g: &Group, has_zones: bool) -> bool {
+/// Only the exact local two-field schema is adapted here. Multi-source or
+/// extra-field panels retain their existing editors and preference keys.
+pub(super) fn local_brightness(g: &Group) -> bool {
+    g.name == "Brightness"
+        && g.hardware.is_none()
+        && g.fields.len() == 2
+        && g.fields
+            .iter()
+            .any(|f| f.label == "Enabled" && f.kind == "toggle")
+        && g.fields.iter().any(|f| {
+            f.label == "Brightness"
+                && f.kind == "range"
+                && f.min == 0
+                && f.max == 100
+                && f.step == 1
+                && f.input_step.is_none_or(|step| step == 1)
+                && f.unit == "%"
+        })
+}
+
+/// The legacy preference-only editor must not acquire a live write path,
+/// initialize missing settings, or substitute the modern default on draw.
+pub(super) fn local_brightness_fields(ui: &mut Ui, form: &mut Form) {
+    let enabled_key = brightness("Enabled");
+    let level_key = brightness("Brightness");
+    let mut enabled = matches!(form.get(&enabled_key), Some(Preference::Toggle(true)));
+    let mut level = match form.get(&level_key) {
+        Some(Preference::Number(n @ 0..=100)) => *n,
+        _ => 0,
+    };
+    let (toggled, changed) = brightness_fields(ui, &mut enabled, &mut level, None);
+    if toggled {
+        form.set(enabled_key, Preference::Toggle(enabled));
+    }
+    if changed {
+        form.set(level_key, Preference::Number(level));
+    }
+}
+
+/// The shared effect editor offers Advanced only on a route that actually
+/// supports it. Quick-only controls retain their existing preset adapter.
+pub(super) fn effect_view(ui: &mut Ui, advanced: bool) -> bool {
+    if !advanced {
+        overline(ui, tr("Quick Effects"));
+        return false;
+    }
+    let id = ui.id().with("lighting-effect-view");
+    let mut mode = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    if let Some(next) = lighting_effect_mode(ui, mode) {
+        mode = next;
+        ui.data_mut(|d| d.insert_temp(id, mode));
+    }
+    mode == 1
+}
+
+fn wired_tkl_hint() -> String {
+    trf!(
+        "Close other RGB apps. On USB, press Fn + Ctrl + 2 for {0}, then choose {1}. Fn + F12 raises brightness.",
+        tr("Static"),
+        tr("Read controls")
+    )
+}
+
+pub(super) fn combined(pid: u16, g: &Group, has_zones: bool) -> bool {
     match g.name {
         "Effects" => has_zones || g.fields.iter().any(|f| f.label == "Quick Effect"),
-        "Brightness" => {
+        "Brightness" if !crate::catalog::scenes::frame_effects_only(pid) => {
             has_zones
                 || g.fields
                     .iter()
                     .any(|f| matches!(f.label.as_str(), "Brightness" | "Global Brightness"))
         }
         _ => false,
+    }
+}
+
+pub(super) fn setup(ui: &mut Ui, pid: u16) {
+    if pid == 0x1013 {
+        caption(
+            ui,
+            trf!(
+                "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.",
+                tr("Spectrum Cycling")
+            ),
+        );
+    } else if crate::catalog::scenes::frame_effects_only(pid) {
+        caption(
+            ui,
+            trf!(
+                "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.",
+                tr("Spectrum Cycling")
+            ),
+        );
     }
 }
 
@@ -156,6 +260,12 @@ fn zone_override(p: &Product, key: &str, level: bool) -> bool {
 }
 
 impl Form {
+    fn has_effect_draft(&self) -> bool {
+        self.draft
+            .keys()
+            .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"))
+    }
+
     fn linked(&self, model: u16, level: bool) -> bool {
         presets::together(model, level, |k| self.get(k))
     }
@@ -201,9 +311,45 @@ impl Form {
     fn preset(&self) -> anyhow::Result<Option<Value>> {
         presets::from_preferences(|name| self.get(&effects(name)))
     }
-    fn level_fields(&mut self, ui: &mut Ui) {
-        if !self.mixed_levels.is_empty() {
-            heading(ui, tr("Brightness"));
+    pub(super) fn level_fields(&mut self, ui: &mut Ui) {
+        let mixed =
+            !self.mixed_levels.is_empty() && !self.draft.contains_key(&brightness("Brightness"));
+        let mut enabled = if mixed {
+            self.mixed_levels.iter().any(|&(_, n)| n != 0)
+        } else {
+            self.get(&brightness("Enabled")) != Some(&Preference::Toggle(false))
+        };
+        let stored = match self.get(&brightness("Brightness")) {
+            Some(Preference::Number(n @ 0..=100)) => Some(*n),
+            _ => None,
+        };
+        let mut value = if mixed {
+            let count = self.mixed_levels.len() as i32;
+            (self
+                .mixed_levels
+                .iter()
+                .map(|&(_, n)| i32::from(n))
+                .sum::<i32>()
+                + count / 2)
+                / count
+        } else {
+            stored.unwrap_or(33)
+        };
+        let (toggled, changed) = brightness_fields(ui, &mut enabled, &mut value, Some(33));
+        if changed
+            || toggled
+            || (!mixed
+                && stored.is_none()
+                && enabled
+                && command(ui, tr("Use 33% default")).clicked())
+        {
+            self.draft
+                .insert(brightness("Brightness"), Preference::Number(value));
+            self.draft
+                .insert(brightness("Enabled"), Preference::Toggle(enabled));
+            self.mixed_levels.clear();
+        }
+        if mixed {
             caption(
                 ui,
                 tr(
@@ -211,41 +357,16 @@ impl Form {
                 ),
             );
             ui.horizontal_wrapped(|ui| {
-                for &(label, n) in &self.mixed_levels {
-                    if command(ui, trf!("Use {0} · {1}%", tr(label), n)).clicked() {
+                for &(label, value) in &self.mixed_levels {
+                    if command(ui, trf!("Use {0} · {1}%", tr(label), value)).clicked() {
                         self.draft
-                            .insert(brightness("Brightness"), Preference::Number(n.into()));
+                            .insert(brightness("Brightness"), Preference::Number(value.into()));
                         self.draft
-                            .insert(brightness("Enabled"), Preference::Toggle(n != 0));
+                            .insert(brightness("Enabled"), Preference::Toggle(value != 0));
                     }
                 }
             });
-            return;
-        }
-        let mut enabled = self.get(&brightness("Enabled")) != Some(&Preference::Toggle(false));
-        let stored = match self.get(&brightness("Brightness")) {
-            Some(Preference::Number(n @ 0..=100)) => Some(*n),
-            _ => None,
-        };
-        let mut value = stored.unwrap_or(33);
-        let toggled = header_row(ui, |ui| {
-            leading_header_switch(ui, &mut enabled, tr("BRIGHTNESS")).changed()
-        })
-        .inner;
-        ui.add_space(6.);
-        if toggled && enabled && value == 0 {
-            value = 33;
-        }
-        if amount(ui, "quick-brightness", &mut value, 0..=100, 1, "%", enabled)
-            || toggled
-            || (stored.is_none() && enabled && command(ui, tr("Use 33% default")).clicked())
-        {
-            self.draft
-                .insert(brightness("Brightness"), Preference::Number(value));
-            self.draft
-                .insert(brightness("Enabled"), Preference::Toggle(enabled));
-        }
-        if stored.is_none() && enabled {
+        } else if stored.is_none() && enabled {
             caption(
                 ui,
                 tr("Brightness stays unchanged until you choose a level."),
@@ -294,6 +415,19 @@ impl App {
         }
     }
     pub(in crate::ui) fn saved_quick_lighting(&self, plan: &Plan) -> bool {
+        if plan.fixed_brightness_only() {
+            return PRODUCTS
+                .get(&plan.pid)
+                .and_then(|p| self.library.products.get(&p.model))
+                .and_then(|set| set.settings.get(&set.selected))
+                .and_then(|values| values.get(&plan.pid))
+                .is_some_and(|values| {
+                    plan.live_edits().iter().all(|edit| {
+                        values.get(&crate::catalog::saved::setting_key(edit.control))
+                            == Some(&edit.next)
+                    })
+                });
+        }
         let level = match self.saved_lighting(plan.pid, true) {
             Some(Value::Brightness(raw)) => Some(raw),
             _ => None,
@@ -353,7 +487,7 @@ impl App {
 
     fn live_rows(&self, pid: u16) -> Vec<(Control, Value)> {
         if self.hardware.selected != Some(pid)
-            || !self.hardware.connected.contains(&pid)
+            || !self.hardware.allows_lighting(pid)
             || self.hardware.pending_read(pid)
         {
             return Vec::new();
@@ -368,7 +502,7 @@ impl App {
                     .hardware
                     .readings
                     .iter()
-                    .any(|(c, _, _)| matches!(c, Control::Effect { .. })));
+                    .any(|(c, _, _)| matches!(c, Control::Effect { mask, .. } if *mask != 0)));
         self.hardware
             .readings
             .iter()
@@ -377,6 +511,78 @@ impl App {
             .filter(|(c, _, _)| !incomplete || (standalone && *c == Control::BladeBrightness))
             .filter_map(|(c, v, _)| v.as_ref().ok().map(|v| (*c, *v)))
             .collect()
+    }
+    /// One authoritative list for the master, its preview buffers and
+    /// Individual zone controls. Native single-backlight adapters are
+    /// resolved by the same engine helper used to construct the write plan.
+    pub(super) fn live_brightness_controls(&self, pid: u16) -> Option<Vec<Control>> {
+        if self.catalog_preview(pid) {
+            return None;
+        }
+        let actual = self.live_rows(pid);
+        if crate::catalog::strips::spec(pid).is_some()
+            && !hardware::complete_argb_live_brightness(pid, &self.hardware.readings)
+        {
+            return None;
+        }
+        let zones = Zone::read(pid, &actual).ok()?;
+        let levels = Zone::levels(pid, &actual, &zones).ok()?;
+        (!levels.is_empty()).then(|| levels.into_iter().map(|(c, _)| c).collect())
+    }
+
+    /// Allow local editing only on a connection with a supported shared
+    /// lighting path. An active device also needs verified live levels.
+    pub(super) fn shared_brightness_available(&self, pid: u16) -> bool {
+        crate::catalog::scenes::candidate(pid)
+            && (self.catalog_preview(pid)
+                || !self.hardware.connected.contains(&pid)
+                || self.live_brightness_controls(pid).is_some())
+    }
+
+    fn effect_read_problem(&self, ui: &mut Ui, p: &Product, partial: bool, software: bool) {
+        if !software {
+            caption(
+                ui,
+                if partial {
+                    tr(
+                        "Some effects could not be read. Shared colors stay local. Use Individual zone controls for the available zones.",
+                    )
+                } else {
+                    tr("Color changes stay in this profile until the device confirms its effects.")
+                },
+            );
+        }
+        // Show the failed phase in Quick Effects, even if a different
+        // unavailable control owns this page's Read controls action.
+        let Some((control, Err(reason), _)) = self
+            .hardware
+            .readings
+            .iter()
+            .find(|(c, r, _)| matches!(c, Control::Effect { .. }) && r.is_err())
+        else {
+            return;
+        };
+        let label = p
+            .diagnostic_label(*control)
+            .unwrap_or_else(|| control.label());
+        caption(ui, format!("{} · {}", tr(label), notice(reason)));
+        // Both USB TKL manuals document the built-in Static shortcut.
+        // This does not authorize a write, infer an effect list, or use
+        // cable settings for the receiver or Bluetooth variants.
+        if matches!(p.pid, 0x02d7 | 0x02d4)
+            && matches!(
+                control,
+                Control::Effect {
+                    tx: 0x1f,
+                    zone: 5,
+                    ..
+                }
+            )
+            && !software
+            && !partial
+        {
+            caption(ui, wired_tkl_hint());
+        }
     }
     pub(super) fn edit_fixed_leds(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         let key = effects("Quick Effect");
@@ -433,7 +639,7 @@ impl App {
         p: &Product,
         form: &Form,
     ) -> Option<crate::studio::Program> {
-        if !form.linked(p.model, false) {
+        if form.keyboard_effect.is_some() || !form.linked(p.model, false) {
             return None;
         }
         let actual = self.live_rows(p.pid);
@@ -468,13 +674,11 @@ impl App {
         let ready = self.scene_ready()
             && self.can_play_target(target)
             && !self.catalog_preview(p.pid)
-            && !form
-                .draft
-                .keys()
-                .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"));
+            && !form.has_effect_draft();
 
         if started {
             self.studio.live_regions(ui, target);
+            self.frame_rate_label(ui, p.pid, false);
         }
         let mut stop = false;
         let mut play = false;
@@ -513,6 +717,34 @@ impl App {
         }
     }
 
+    pub(super) fn edit_port_brightness_link(
+        &mut self,
+        ui: &mut Ui,
+        p: &Product,
+        g: &Group,
+        form: &mut Form,
+    ) {
+        // Only the link preference belongs here. The old model-level
+        // Port Brightness value has no native port target; keep it in saved
+        // profiles for compatibility, but use the verified zone editors.
+        let Some(field) = g
+            .fields
+            .iter()
+            .copied()
+            .find(|f| f.label == "Adjust All Ports")
+        else {
+            return;
+        };
+        self.local_gesture(ui, p, form, |ui, form| {
+            let k = key("Lighting", g.name, &field.label);
+            ui.push_id(&k, |ui| {
+                if let Some(value) = edit(ui, field, form.get(&k), false) {
+                    form.set(k.clone(), value);
+                }
+            });
+        });
+    }
+
     pub(super) fn edit_quick_lighting(
         &mut self,
         ui: &mut Ui,
@@ -535,6 +767,9 @@ impl App {
         let actual = self.live_rows(p.pid);
         let live = Live::read(p.pid, &actual);
         let preview = self.catalog_preview(p.pid);
+        if !level && !preview && p.pid == dock::CHROMA {
+            self.chroma_mouse_level(ui);
+        }
         let frame = !level && static_frame::available(p.pid, &actual);
         let standard = if level {
             None
@@ -553,31 +788,61 @@ impl App {
             .copied()
             .filter(|f| {
                 if level {
-                    !matches!(
+                    !(matches!(
                         f.label.as_str(),
                         "Enabled" | "Brightness" | "Global Brightness"
-                    )
+                    ) || p.controls.contains(&Control::Ports)
+                        && matches!(f.label.as_str(), "Adjust All Ports" | "Port Brightness"))
                 } else {
                     f.label != "Quick Effect"
                 }
             })
             .collect::<Vec<_>>();
         if !extras.is_empty() {
-            self.local_gesture(ui, p, form, |ui, form| {
-                for f in &extras {
-                    let k = key("Lighting", g.name, &f.label);
-                    ui.push_id(&k, |ui| {
-                        if let Some(v) = edit(ui, f, form.get(&k), false) {
-                            form.set(k.clone(), v);
-                        }
-                    });
-                }
+            // The local master below must see the final pointer position
+            // before its release can be consumed by a sibling field.
+            ui.push_id("lighting-extras", |ui| {
+                self.local_gesture(ui, p, form, |ui, form| {
+                    for f in &extras {
+                        let k = key("Lighting", g.name, &f.label);
+                        ui.push_id(&k, |ui| {
+                            if let Some(v) = edit(ui, f, form.get(&k), false) {
+                                form.set(k.clone(), v);
+                            }
+                        });
+                    }
+                });
             });
+        }
+        if frame
+            && can_write
+            && static_frame::edition_candidate(p.pid)
+            && let Some(unit) = self.hardware.arrival(p.pid)
+        {
+            self.studio.wanted = Some((p.pid, unit));
+            if let Some(panel) = self.prepared_panel(p.model)
+                && let Some(plan) = Plan::edition_orange(p.pid, &actual, &panel)
+            {
+                let ready = self.pending.is_none() && self.confirmation.is_none();
+                if ui
+                    .add_enabled(
+                        ready,
+                        Button::new(tr("Lamborghini Edition · Orange keyboard…")),
+                    )
+                    .clicked()
+                {
+                    self.confirmation = Some(Job::QuickLighting(plan));
+                }
+                caption(
+                    ui,
+                    tr("Approximate static color for the keyboard only. The lid stays unchanged."),
+                );
+            }
         }
         let together = form.linked(p.model, level);
         if !together && can_write {
             if level {
-                heading(ui, tr("Brightness"));
+                ui.add_enabled_ui(false, |ui| form.level_fields(ui));
             }
             caption(
                 ui,
@@ -602,7 +867,7 @@ impl App {
             && together
             && !preview
             && !software_frame
-            && can_write
+            && (can_write || crate::catalog::scenes::frame_effects_only(p.pid))
             && let Some(unit) = self.hardware.arrival(p.pid)
             && crate::catalog::scenes::candidate(p.pid)
             && crate::studio::layout::variants(p.model).any(|(_, layout)| layout.frames)
@@ -616,7 +881,7 @@ impl App {
                 })
                 && form.get(&effects("Quick Effect")).is_some()
             {
-                self.studio.show_panel_error(ui, p.pid);
+                self.show_panel_error(ui, p.pid);
             }
         }
         if frame && can_write {
@@ -633,18 +898,7 @@ impl App {
                 let any = actual
                     .iter()
                     .any(|(c, _)| matches!(c, Control::Effect { .. }));
-                caption(
-                    ui,
-                    if any {
-                        tr(
-                            "Some effects could not be read. Shared colors stay local. Use Individual zone controls for the available zones.",
-                        )
-                    } else {
-                        tr(
-                            "Only brightness is available. Colors stay local. Close other RGB apps and read the controls again.",
-                        )
-                    },
-                );
+                self.effect_read_problem(ui, p, any, software_frame);
             } else if mask.is_some_and(|m| m & 2 == 0) {
                 caption(
                     ui,
@@ -679,8 +933,7 @@ impl App {
                 if software_frame {
                     let field = g.fields.iter().copied().find(|f| f.label == "Quick Effect");
                     let mut ed = Editor::read(|k| form.get(&effects(k)));
-                    let fps_key = crate::studio::quick::ARGB_FPS_KEY;
-                    for k in [fps_key, "Color boost"] {
+                    for k in crate::studio::quick::FRAME_FIELDS {
                         if let Some(v) = form.get(&effects(k)) {
                             ed.0.insert(k, v.clone());
                         }
@@ -750,13 +1003,22 @@ impl App {
             return;
         }
         let ready = self.pending.is_none() && self.confirmation.is_none();
-        let before = form.draft.clone();
         let profile = self.library.products.get(&p.model).map(|set| &set.selected);
-        ui.push_id((p.pid, profile), |ui| {
-            ui.add_enabled_ui(ready, |ui| show(ui, form));
-        });
         let id = ui.id().with(("zones", p.pid, profile, level));
-        if !ready || hardware::completed_edit(ui, id, before, form.draft.clone()).is_none() {
+        // Two zones can have the same label. Keep each selector and raw
+        // value even when the display combines them into a single summary.
+        let source: Vec<_> = actual
+            .iter()
+            .copied()
+            .filter(|(c, _)| c.device_lighting())
+            .collect();
+        let completed = ui
+            .push_id((p.pid, profile), |ui| {
+                ui.add_enabled_ui(ready, |ui| form.draft_gesture(ui, id, source, show))
+                    .inner
+            })
+            .inner;
+        if completed.is_none() {
             if !level {
                 self.frame_quick_controls(ui, p, form, false);
             }
@@ -767,7 +1029,7 @@ impl App {
         } else {
             presets::FIELDS
                 .into_iter()
-                .chain([crate::studio::quick::ARGB_FPS_KEY, "Color boost"])
+                .chain(crate::studio::quick::FRAME_FIELDS)
                 .map(effects)
                 .collect()
         };
@@ -777,6 +1039,23 @@ impl App {
                 self.frame_quick_controls(ui, p, form, false);
             }
             return;
+        }
+        // Never leak a drag into independent controls. Synchronize only
+        // once the linked gesture is complete and its settings are saved.
+        if level
+            && let Some(raw) = form.live_level()
+            && let Some(controls) = self.live_brightness_controls(p.pid)
+        {
+            for control in controls {
+                if let Some((_, Ok(_), edit)) = self
+                    .hardware
+                    .readings
+                    .iter_mut()
+                    .find(|(c, _, _)| *c == control)
+                {
+                    *edit = Some(Value::Brightness(raw));
+                }
+            }
         }
         self.product.saved_lighting.include(&changed);
         if !level
@@ -846,6 +1125,41 @@ impl App {
             Err(e) => self.hardware.message = e.to_string(),
         }
     }
+    fn chroma_mouse_level(&self, ui: &mut Ui) {
+        let pid = match dock::chroma_source(&self.hardware.arrivals, &self.hardware.units) {
+            dock::ChromaSource::Mouse(pid, _) => pid,
+            dock::ChromaSource::Ambiguous => {
+                caption(
+                    ui,
+                    tr("Multiple compatible mice detected. Battery source unknown."),
+                );
+                return;
+            }
+            dock::ChromaSource::None => return,
+        };
+        let name = PRODUCTS[&pid].name;
+        let Some(((level, charge), age)) = self
+            .hardware
+            .catalog_charge(pid)
+            .zip(self.hardware.battery_age(pid))
+        else {
+            caption(
+                ui,
+                format!("{name} · {}", tr("Battery temporarily unavailable")),
+            );
+            return;
+        };
+        let value = match charge {
+            crate::catalog::Charge::Known(false) => format!("{level}% • {}", tr("Not charging")),
+            _ => crate::ui::hardware::control_value(Value::Battery(level, charge)),
+        };
+        let last = if age.as_secs() < 60 {
+            trf!("Last read · {0} s ago", age.as_secs())
+        } else {
+            trf!("Last read · {0} min ago", age.as_secs() / 60)
+        };
+        caption(ui, format!("{name} · {value} · {last}"));
+    }
     fn dock_effect(&mut self, ui: &mut Ui, pid: u16, level: Option<u8>, auto: bool) {
         if self.hardware.lighting_paused(pid) || self.catalog_preview(pid) {
             return;
@@ -892,10 +1206,25 @@ impl App {
         pid: u16,
         form: &mut Form,
     ) -> Option<SavedLighting> {
+        form.keyboard_effect = None;
         let actual = self.live_rows(pid);
         let live = Live::read(pid, &actual)?;
         let product = PRODUCTS.get(&pid)?;
         if self.catalog_preview(pid) {
+            return None;
+        }
+        // Use the existing single-zone editor and its effect-5 receipt.
+        // A linked preference or pending draft must never turn into a
+        // partial write or clear the saved lid override.
+        if !self.hardware.radios.contains_key(&pid)
+            && self
+                .hardware
+                .arrival(pid)
+                .is_some_and(|u| u.pid == pid && !u.bluetooth)
+            && !form.has_effect_draft()
+            && let Some(keyboard) = Zone::separate_keyboard_effect(pid, &actual)
+        {
+            form.keyboard_effect = Some(keyboard);
             return None;
         }
         let levels = form.linked(product.model, true);
@@ -909,8 +1238,15 @@ impl App {
         let battery_running = self.playing_dock_battery(pid)
             && battery_effect(pid, form.saved.get(&self::effects("Quick Effect")));
         let frame_running = self.quick_port_playing(Output::Product(product.model), pid);
+        let individual = self
+            .library
+            .products
+            .get(&product.model)
+            .and_then(|set| set.settings.get(&set.selected))
+            .and_then(|values| values.get(&pid))
+            .is_some_and(|values| values.keys().any(|k| zone_override(product, k, true)));
         let source = &mut self.product.saved_lighting;
-        source.brightness &= available.brightness;
+        source.brightness &= available.brightness && !individual;
         source.effects = available.effects && (source.effects || battery_running || frame_running);
         form.show_device(
             &live,
@@ -951,7 +1287,9 @@ impl App {
         };
         let level = live
             .as_ref()
-            .filter(|_| form.linked(product.model, true))
+            .filter(|_| {
+                form.linked(product.model, true) && self.live_brightness_controls(pid).is_some()
+            })
             .and_then(|v| v.changed_level(form.live_level()));
         let effect = if !crate::studio::quick::handles(pid) && form.linked(product.model, false) {
             form.preset()
@@ -979,9 +1317,10 @@ impl App {
         let Some(product) = PRODUCTS.get(&pid) else {
             return;
         };
-        let levels = form.linked(product.model, true);
-        let linked_effects =
-            !crate::studio::quick::handles(pid) && form.linked(product.model, false);
+        let levels = form.keyboard_effect.is_none() && form.linked(product.model, true);
+        let linked_effects = form.keyboard_effect.is_none()
+            && !crate::studio::quick::handles(pid)
+            && form.linked(product.model, false);
         if live.is_some() && self.catalog_preview(pid) {
             return;
         }
@@ -1007,7 +1346,7 @@ impl App {
         }
         let level = live
             .as_ref()
-            .filter(|_| levels)
+            .filter(|_| levels && self.live_brightness_controls(pid).is_some())
             .and_then(|v| v.changed_level(form.live_level()));
         let battery = linked_effects && battery_effect(pid, form.get(&effects("Quick Effect")));
         if battery {
@@ -1148,6 +1487,130 @@ mod tests {
     use super::*;
     mod workflows;
 
+    #[test]
+    fn shared_profile_brightness_keeps_stored_level_on_draw() {
+        let ctx = Context::default();
+        for zero_default in [None, Some(100)] {
+            for disabled in [false, true] {
+                for level in [0, 47, 100] {
+                    let mut light = Light {
+                        disabled,
+                        level,
+                        ..Light::default()
+                    };
+                    let before = light;
+                    crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(520.);
+                        shared_catalog_card(ui, None, "", |ui| {
+                            profile_brightness(ui, &mut light, zero_default);
+                        });
+                    });
+                    assert_eq!(light, before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_local_brightness_draw_does_not_insert_or_replace_preferences() {
+        let ctx = Context::default();
+        let panel = panels::for_tab(0x0221, "Lighting")
+            .iter()
+            .find(|g| g.title == "Brightness")
+            .unwrap();
+        let group = Group {
+            name: "Brightness",
+            hardware: None,
+            fields: panel.fields.iter().collect(),
+            model_fields: vec![],
+        };
+        assert!(local_brightness(&group));
+        let mut form = Form::default();
+        for existing in [false, true] {
+            if existing {
+                form.saved
+                    .insert(brightness("Enabled"), Preference::Toggle(false));
+                form.saved
+                    .insert(brightness("Brightness"), Preference::Number(47));
+            }
+            let before = form.saved.clone();
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                local_brightness_fields(ui, &mut form);
+            });
+            assert!(form.draft.is_empty());
+            assert_eq!(form.saved, before);
+        }
+    }
+
+    #[test]
+    fn legacy_quick_only_effect_view_does_not_offer_unsupported_advanced_mode() {
+        let ctx = Context::default();
+        for advanced in [false, true] {
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                assert!(!effect_view(ui, advanced));
+            });
+            let shown = frame.shapes.iter().any(|s| {
+                matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == tr("Advanced Effects"))
+            });
+            assert_eq!(shown, advanced);
+        }
+    }
+
+    #[test]
+    fn frame_setup_preserves_the_brightness_card_and_localizes_the_effect() {
+        use crate::i18n::Language;
+        for pid in [0x1013, 0x059f, 0x05ad, 0x05b6, 0x05b9] {
+            for card in crate::panels::for_tab(pid, "Lighting") {
+                let g = Group {
+                    name: &card.title,
+                    hardware: None,
+                    fields: card.fields.iter().collect(),
+                    model_fields: vec![],
+                };
+                assert_eq!(combined(pid, &g, false), g.name == "Effects");
+            }
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(1.5);
+            let before = Language::current();
+            for &language in Language::ALL {
+                language.activate();
+                crate::ui::configure_fonts(&ctx);
+                let out = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(265., 272.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(240.);
+                        setup(ui, pid);
+                    },
+                );
+                let name = tr("Spectrum Cycling");
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text().contains(name) => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    text.galley.size().x <= 241.,
+                    "{language:?} {:?}",
+                    text.galley.size()
+                );
+                if language == Language::Japanese {
+                    assert!(text.galley.text().contains("内蔵エフェクト"));
+                }
+            }
+            before.activate();
+        }
+    }
+
     fn zones(levels: [u8; 2]) -> Vec<(Control, Value)> {
         [4, 5]
             .into_iter()
@@ -1166,6 +1629,48 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn lancehead_shared_brightness_requires_a_supported_transport_and_live_levels() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let receiver = 0x006f;
+        let usb = 0x0070;
+        assert!(!app.shared_brightness_available(receiver));
+        assert!(app.shared_brightness_available(usb));
+
+        // USB may discover live regions. Stored LED readings alone do not
+        // establish a linked live write path.
+        for pid in [receiver, usb] {
+            app.hardware.selected = Some(pid);
+            app.hardware.connected = vec![pid];
+            app.hardware.readings = vec![(
+                Control::Brightness {
+                    tx: 0x3f,
+                    extended: true,
+                    zone: 4,
+                },
+                Ok(Value::Brightness(128)),
+                Some(Value::Brightness(128)),
+            )];
+            assert!(!app.shared_brightness_available(pid));
+        }
+
+        let live = Control::Zone { tx: 0x1f, zone: 4 };
+        app.hardware.readings.push((
+            live,
+            Ok(Value::Brightness(128)),
+            Some(Value::Brightness(128)),
+        ));
+        assert!(app.shared_brightness_available(usb));
+
+        app.hardware.readings.push((
+            Control::Zone { tx: 0x1f, zone: 1 },
+            Err("Incomplete read".into()),
+            None,
+        ));
+        assert!(!app.shared_brightness_available(usb));
     }
 
     #[test]
@@ -1724,6 +2229,30 @@ mod tests {
             .insert(brightness("Enabled"), Preference::Toggle(true));
         f.show_device(&live, SavedLighting::default());
         assert_eq!(live.changed_level(f.live_level()), Some(51));
+    }
+
+    #[test]
+    fn mixed_brightness_master_is_visible_without_an_edit() {
+        let ctx = Context::default();
+        let mut form = Form::default();
+        form.show_device(
+            &Live::read(0xa7, &zones([26, 51])).unwrap(),
+            SavedLighting::default(),
+        );
+        let frame =
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| form.level_fields(ui));
+        for &(zone, level) in &form.mixed_levels {
+            let expected = trf!("Use {0} · {1}%", tr(zone), level);
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == expected))
+            );
+        }
+        assert!(form.draft.is_empty());
+        assert_eq!(form.live_level(), None);
+        assert_eq!(form.mixed_levels.len(), 2);
     }
 
     #[test]

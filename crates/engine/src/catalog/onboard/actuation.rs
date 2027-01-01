@@ -14,6 +14,7 @@ pub mod gaming;
 mod legacy;
 pub mod magnetic;
 pub mod modtap;
+pub mod presets;
 pub mod priority;
 pub mod travel;
 use legacy::ASSIGNMENT;
@@ -88,6 +89,13 @@ pub fn priority_on_customize(pid: u16) -> bool {
 pub fn configurable(pid: u16) -> bool {
     supported(pid) || priority_on_customize(pid)
 }
+/// These two Huntsman dispatchers edit table 1 for Dual-Keypress Priority
+/// and custom Gaming Mode keys. Neither feature is in their slot export.
+/// Keep this separate from the ordinary PC shortcut and Snap Tap flags.
+pub fn active_table_only(pid: u16) -> bool {
+    matches!(pid, 0x02e5 | 0x02e6)
+}
+const ACTIVE_TABLE: &str = "Switch to onboard slot 1 to edit this setting.";
 pub fn supported(pid: u16) -> bool {
     rapid(pid) || legacy(pid)
 }
@@ -500,7 +508,7 @@ impl Packet {
         };
         read(l, self.op, slot, &keys)
     }
-    fn send(&self, l: &mut Link, slot: u8, data: &[u8]) -> Result<()> {
+    fn send(&self, l: &mut Link, slot: u8, data: &[u8], record: impl FnOnce()) -> Result<()> {
         let (class, payload) = if gaming::packet(self.op) {
             (
                 0,
@@ -509,13 +517,7 @@ impl Packet {
         } else {
             (2, data)
         };
-        l.request(
-            tx(l, slot)?,
-            class,
-            self.op,
-            payload.len().try_into()?,
-            payload,
-        )?;
+        l.set_tracked(tx(l, slot)?, (class, self.op), payload, record)?;
         ensure!(
             self.current(l, slot)? == data,
             "Switch settings did not match after saving"
@@ -542,6 +544,15 @@ enum CommitIntent {
 
 impl Plan {
     pub fn review(l: &mut Link, slot: u8, desired: &Tuning) -> Result<Self> {
+        ensure!(
+            !active_table_only(l.pid)
+                || (desired.gaming.combos.is_none()
+                    && !desired.priority.contains_key(&priority::Feature::Dual)),
+            "This setting is available only in the live editor."
+        );
+        Self::prepare(l, slot, desired)
+    }
+    fn prepare(l: &mut Link, slot: u8, desired: &Tuning) -> Result<Self> {
         let mut plan = Self {
             pid: l.pid,
             slot,
@@ -617,7 +628,7 @@ impl Plan {
         self.pid == other.pid && self.requested == other.requested
     }
     pub fn commit(&self, l: &mut Link, check: impl FnMut(&mut Link) -> Result<()>) -> Result<()> {
-        self.commit_tracked(l, check, || Ok(()), CommitIntent::Edit)
+        self.commit_tracked(l, check, || Ok(()), || {}, CommitIntent::Edit)
     }
     // Only a packet handed to the transport creates an uncertain write.
     // A stale read before that point must never make an unrelated byte
@@ -626,7 +637,8 @@ impl Plan {
         &self,
         l: &mut Link,
         mut check: impl FnMut(&mut Link) -> Result<()>,
-        mut sending: impl FnMut() -> Result<()>,
+        mut before_send: impl FnMut() -> Result<()>,
+        mut record: impl FnMut(),
         intent: CommitIntent,
     ) -> Result<()> {
         ensure!(l.pid == self.pid, "Different device for actuation settings");
@@ -640,9 +652,11 @@ impl Plan {
                 );
                 if packet.prior != packet.next {
                     check(l)?;
-                    sending()?;
-                    attempted.push(packet);
-                    packet.send(l, self.slot, &packet.next)?;
+                    before_send()?;
+                    packet.send(l, self.slot, &packet.next, || {
+                        attempted.push(packet);
+                        record();
+                    })?;
                 }
             }
             if !attempted.is_empty() {
@@ -674,16 +688,17 @@ impl Plan {
                     }
                     ensure!(now == packet.next, "Switch changed externally");
                     check(l)?;
-                    packet.send(l, self.slot, &packet.prior)
+                    packet.send(l, self.slot, &packet.prior, || {})
                 })();
                 if rollback.is_err() {
                     failed += 1;
                 }
             }
-            ensure!(
-                failed == 0,
-                "{e:#}. Could not restore {failed} actuation reports. Read the device again."
-            );
+            if failed > 0 {
+                return Err(e.context(format!(
+                    "Could not restore {failed} actuation reports. Read the device again"
+                )));
+            }
             return Err(e);
         }
         Ok(())
@@ -698,6 +713,7 @@ pub struct Snapshot {
     pub snap_tap_gated: bool,
     driver: bool,
     map: Option<keymap::Address>,
+    edition: Option<u8>,
     pub values: Tuning,
     pub unavailable: BTreeMap<priority::Feature, String>,
     pub gaming_error: Option<String>,
@@ -758,6 +774,7 @@ impl Snapshot {
             snap_tap_gated: false,
             driver,
             map,
+            edition: presets::edition(l, id),
             values: Tuning::default(),
             unavailable: Default::default(),
             gaming_error: None,
@@ -801,7 +818,13 @@ impl Snapshot {
     }
     fn update(&self, l: &mut Link, delta: Tuning) -> Result<Self> {
         self.check(l)?;
-        let plan = Plan::review(l, self.slot.id, &delta)?;
+        if !delta.keys.is_empty() && self.edition.is_some() {
+            ensure!(
+                self.edition == presets::edition(l, self.slot.id),
+                "The keyboard changed"
+            );
+        }
+        let plan = Plan::prepare(l, self.slot.id, &delta)?;
         let stale = "Another editor changed these switches. Read actuation again.";
         for packet in &plan.packets {
             if packet.op == ASSIGNMENT {

@@ -2,6 +2,33 @@
 use super::*;
 use crate::catalog::hanbo::{Mode, Part, Setting};
 
+// One display-only choice for all cooling pages in this window. Keep
+// physical limits, persisted curves and controller packets in Celsius.
+fn unit_id() -> Id {
+    Id::new("cooling-temperature-units")
+}
+
+pub(super) fn fahrenheit(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp(unit_id())).unwrap_or_default()
+}
+
+pub(super) fn choose_unit(ui: &mut Ui) -> bool {
+    let mut selected = usize::from(fahrenheit(ui));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(120.), 36.), Sense::hover());
+    segments(ui, r, "temperature-units", &["°C", "°F"], &mut selected);
+    let unit = selected == 1;
+    ui.data_mut(|d| d.insert_temp(unit_id(), unit));
+    unit
+}
+
+pub(super) fn temperature(n: u16, fahrenheit: bool) -> String {
+    if fahrenheit {
+        format!("{:.1} °F", f32::from(n) * 0.18 + 32.)
+    } else {
+        format!("{:.1} °C", f32::from(n) / 10.)
+    }
+}
+
 pub(super) fn levels(ui: &mut Ui, x: &mut u8, y: &mut u8) {
     let key = ui.id().with("unified-levels");
     let mut linked = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(true) && x == y;
@@ -70,6 +97,7 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
             tr("CPU temperature · requires UnSynapsed")
         },
     );
+    let fahrenheit = fahrenheit(ui);
     let count = part.count();
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 215.), Sense::click_and_drag());
@@ -80,25 +108,28 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
             area.bottom() - area.height() * f32::from(n) / 100.,
         )
     };
-    let pos = response
-        .interact_pointer_pos()
-        .or_else(|| response.hover_pos());
-    let selected = pos
-        .filter(|p| area.expand(6.).contains(*p))
-        .map(|p| (((p.x - area.left()) / area.width()) * (count - 1) as f32).round() as usize)
-        .filter(|&i| i < count);
-    let key = ui.id().with("point");
-    if response.is_pointer_button_down_on() && !response.dragged() {
-        ui.data_mut(|d| d.insert_temp(key, selected));
+    let pos = edit_position(&response).or_else(|| response.hover_pos());
+    let nearest = |p: Pos2| {
+        if !area.expand(6.).contains(p) {
+            return None;
+        }
+        let point = (((p.x - area.left()) / area.width()) * (count - 1) as f32).round() as usize;
+        (point < count).then_some(point)
+    };
+    let key = response.id.with("point");
+    let primary = primary_pointer(&response);
+    let dragging = primary && (response.dragged() || response.drag_stopped());
+    if primary && let Some(origin) = edit_press(&response) {
+        ui.data_mut(|d| d.insert_temp(key, nearest(origin)));
     }
-    let highlight = if response.dragged() {
+    let highlight = if dragging {
         ui.data(|d| d.get_temp::<Option<usize>>(key))
             .flatten()
-            .or(selected)
+            .or_else(|| pos.and_then(nearest))
     } else {
-        selected
+        pos.and_then(nearest)
     };
-    if (response.clicked() || response.dragged())
+    if (dragging || primary && response.clicked())
         && let Some(i) = highlight.filter(|&i| i < count - 1)
         && let Some(p) = pos
     {
@@ -137,7 +168,7 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
         draw.text(
             point(i, 0) + vec2(0., 13.),
             Align2::CENTER_CENTER,
-            format!("{}°", 20 + i * 10),
+            format!("{}°", if fahrenheit { 68 + i * 18 } else { 20 + i * 10 }),
             FontId::proportional(12.),
             INK,
         );
@@ -158,4 +189,24 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
         ui,
         tr("Drag a point vertically to adjust speed. The last point stays at 100%."),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooling_curves_only_accept_primary_drag() {
+        for part in [Part::Fan, Part::Pump] {
+            let mut original = Setting::new(part, Mode::Advanced);
+            original.curve[0] = 30;
+            original.curve[1] = 55;
+            crate::ui::test_input::assert_primary_drag(
+                original,
+                5.,
+                vec2(0., -22.),
+                |ui, setting| modes(ui, part, setting),
+            );
+        }
+    }
 }

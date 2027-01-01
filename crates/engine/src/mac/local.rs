@@ -69,6 +69,14 @@ pub struct LocalInput {
     run_loop: Ref,
     mode: Owned,
     state: Rc<State>,
+    exclusive: Option<macos::Exclusive>,
+}
+
+fn grants() -> macos::Grants {
+    macos::Grants {
+        listen: objc2_core_graphics::CGPreflightListenEventAccess(),
+        post: objc2_core_graphics::CGPreflightPostEventAccess(),
+    }
 }
 
 pub(super) fn descriptor(d: &Owned, key: &Owned) -> Result<Option<Vec<u8>>> {
@@ -312,6 +320,8 @@ impl LocalInput {
         // Each read pumps only this listener's sources on the worker.
         let name = std::ffi::CString::new(format!("UnSynapsed.Local.{pid}.{mask}"))?;
         let mode = cf_string(&name)?;
+        let exclusive =
+            (options == 1).then(|| macos::Exclusive::new(grants(), std::time::Instant::now()));
         let device = open_handle(d, options)?;
         let state = Rc::new(State {
             sender: device.0.0,
@@ -339,28 +349,64 @@ impl LocalInput {
             run_loop,
             mode,
             state,
+            exclusive,
         })
     }
 
+    pub(crate) fn mouse_report(&self, data: &mut [u8; 16]) -> Result<usize> {
+        ensure!(
+            self.state.mask == 1 << 4
+                && data[0] == 4
+                && self.exclusive.is_none()
+                && !self.state.failed.get(),
+            "No compatible mouse key report"
+        );
+        // Service pending disconnects on this worker's private run loop.
+        // An interrupt must never supply evidence for a direct check.
+        self.pump(true)?;
+        let mut len = 16isize;
+        // SAFETY: the device and fixed-size buffer outlive this synchronous
+        // input request. Only the descriptor-checked report 4 is requested.
+        ensure!(
+            unsafe { IOHIDDeviceGetReport(self.device.0.0, 0, 4, data.as_mut_ptr(), &mut len) }
+                == 0,
+            "Unexpected special-key report"
+        );
+        Ok(len.try_into()?)
+    }
+
     pub fn read(&self, buf: &mut [u8; MAX_REPORT]) -> Result<usize> {
+        if let Some(lease) = &self.exclusive {
+            lease.check(std::time::Instant::now(), grants)?;
+        }
+        self.pump(false)?;
+        let Some((bytes, len)) = self.state.queue.borrow_mut().pop_front() else {
+            return Ok(0);
+        };
+        *buf = bytes;
+        Ok(len)
+    }
+
+    fn pump(&self, discard_reports: bool) -> Result<()> {
         // Unrelated reports on the same interface must not starve the
         // requested collection. Bound work and never wait for new input.
         for _ in 0..QUEUE_LIMIT {
-            if !self.state.queue.borrow().is_empty() || self.state.failed.get() {
+            if self.state.failed.get() || !discard_reports && !self.state.queue.borrow().is_empty()
+            {
                 break;
             }
-            match unsafe { CFRunLoopRunInMode(self.mode.0, 0.0, 1) } {
+            let result = unsafe { CFRunLoopRunInMode(self.mode.0, 0.0, 1) };
+            if discard_reports {
+                self.state.queue.borrow_mut().clear();
+            }
+            match result {
                 3 => break,    // timed out
                 4 => continue, // handled a source
                 _ => bail!("Local input listener stopped"),
             }
         }
         ensure!(!self.state.failed.get(), "Lost USB input notifications");
-        let Some((bytes, len)) = self.state.queue.borrow_mut().pop_front() else {
-            return Ok(0);
-        };
-        *buf = bytes;
-        Ok(len)
+        Ok(())
     }
 }
 

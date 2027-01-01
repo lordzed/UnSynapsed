@@ -13,6 +13,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct State {
+    before_sleep: Option<(operation::Scope, unsynapsed_engine::lighting::SleepCheck)>,
     pending: Option<Request>,
     last: Option<Completed>,
     preview: Option<Preview>,
@@ -111,7 +112,7 @@ impl App {
             return None;
         }
         let master = self.hardware.radios.get(&pid).copied().unwrap_or(pid);
-        if master != pid && (!unique(master) || !crate::pairing::supports(master, pid)) {
+        if master != pid && (!unique(master) || !crate::pairing::carries(master, pid)) {
             return None;
         }
         let unit = self.hardware.arrival(pid)?;
@@ -145,6 +146,49 @@ impl App {
             .filter(|r| r.request.device == device && r.request.current(self))
     }
 
+    // Current worker rules and a previous suspend are separate observations.
+    fn dock_sleep_lines(&self) -> [String; 2] {
+        let active = |target| {
+            if self.snap.rules.get(&target).is_some_and(|r| r.sleep_off) {
+                "on"
+            } else {
+                "off"
+            }
+        };
+        let rules = format!(
+            "Sleep rules now = mouse {}, dock {}",
+            active(Target::Mouse),
+            active(Target::Dock)
+        );
+        let Some(check) = self.dock_sleep_report() else {
+            return [
+                rules,
+                "Suspend check = no verified reading for this connection and profile".into(),
+            ];
+        };
+        let levels = match check.zero_levels {
+            Some(1) => "1 zone at zero brightness".into(),
+            Some(n) => format!("{n} zones at zero brightness"),
+            None => "final brightness unconfirmed".into(),
+        };
+        let reading = format!(
+            "Mouse before suspend = {}, {levels}, effects checked {}, attempted {}, confirmed off {}",
+            if check.charging {
+                "docked or charging"
+            } else {
+                "charging unconfirmed"
+            },
+            check.checked,
+            check.attempted,
+            check.confirmed
+        );
+        [rules, reading]
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn catalog_report_text(&self, pid: u16) -> String {
+        self.report_lines(Some(self.catalog_device(pid))).join("\n")
+    }
     fn report_lines(&self, device: Option<Device>) -> Vec<String> {
         let inventory = if self.stopped {
             "worker stopped"
@@ -190,7 +234,12 @@ impl App {
             {
                 format!("Radio {pid:04X} via {} ({})", p.name, p.connection_id())
             } else if unit.is_none() {
-                format!("{pid:04X} (selected ID)")
+                match product {
+                    Some(p) if p.bluetooth_address() => {
+                        format!("{} (selected ID)", p.connection_id())
+                    }
+                    _ => format!("{pid:04X} (selected ID)"),
+                }
             } else if let Some(p) = product {
                 p.connection_id()
             } else {
@@ -221,7 +270,18 @@ impl App {
             let slot = unit
                 .filter(|_| !switching)
                 .and_then(|_| self.report_slot(device));
+            if device == Device::Mouse(DOCK) && slot.is_some() {
+                lines.extend(self.dock_sleep_lines());
+            }
             lines.push(format!("Active slot = {}", number(slot)));
+            if matches!(device, Device::Catalog(_))
+                && !switching
+                && unit.is_some()
+                && unit == self.hardware.lighting_arrival(pid)
+                && let Some(sample) = self.live_frame_counts(pid)
+            {
+                lines.push(sample.diagnostic());
+            }
             // Reuse only diagnostics that accept this exact route. In
             // particular --via supports catalog mice, not paired keyboards.
             if let (Some(p), Some(unit)) = (product, unit)

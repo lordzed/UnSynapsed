@@ -29,6 +29,46 @@ fn exact_generations_gpu_firmware_and_rechecked_skus() {
 }
 
 #[test]
+fn swapped_keyboard_controllers_cannot_choose_another_blades_thermal_limits() -> Result<()> {
+    let generations = [
+        (0x029f, "RZ09-0483"),
+        (0x02b7, "RZ09-0510"),
+        (0x02c6, "RZ09-0528"),
+        (0x02e0, "RZ09-0581"),
+    ];
+    for (pid, _) in generations {
+        for (expected, model) in generations {
+            let label = format!("Blade 16 ({model}T)\n").to_ascii_lowercase();
+            assert_eq!(policy::check_model(pid, &label).is_ok(), pid == expected);
+        }
+        for label in ["SO690", "4", "", "RZ09-", "Blade 16"] {
+            policy::check_model(pid, label)?;
+        }
+    }
+    let (mut blade, pad, state) = fixture(State::default());
+    let previous = read_with(&mut blade, ac)?;
+    assert_eq!(blocker(blade.pid, previous), None);
+    let mismatched = Setting {
+        hyperboost_mismatch: true,
+        ..previous
+    };
+    assert_eq!(blocker(blade.pid, mismatched), Some(policy::MODEL_MISMATCH));
+    let error = Boost::prepare(
+        &mut blade,
+        previous,
+        pad,
+        Some(0x2717),
+        Some("RZ09-0483U"),
+        ac,
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("matching Blade model"));
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn hottest_sensor_wins_with_hysteresis_and_bounded_fallback() {
     let mut policy = Policy::new(0x2b7, &[1, 3, 0, 0], Some(0x2717), None).unwrap();
     let temps = |cpu, gpu| Temperatures {
@@ -59,27 +99,68 @@ fn hottest_sensor_wins_with_hysteresis_and_bounded_fallback() {
     assert_eq!(policy.rpm(temps(0, 400)), 2400);
 }
 
+#[test]
+fn sample_history_stays_within_app_policy_on_all_four_controllers() -> Result<()> {
+    use std::time::Duration;
+    assert!(!due(Duration::from_millis(999))?);
+    assert!(due(Duration::from_millis(1000))?);
+    assert!(due(Duration::from_millis(4999))?);
+    assert!(due(Duration::from_millis(5000)).is_err());
+    // The eighth vendor row starts above 85 C CPU or the model-specific
+    // GPU boundary below. It is not an additional UnSynapsed speed.
+    for (pid, gpu, boundary, cpu_return, gpu_return) in [
+        (0x029f, 0x2717, 800, 730, 710),
+        (0x02b7, 0x2717, 730, 750, 670),
+        (0x02c6, 0x2c19, 710, 730, 640),
+        (0x02e0, 0x2c18, 710, 730, 640),
+    ] {
+        let mut policy = Policy::new(pid, &[2, 0, 0, 0], Some(gpu), None)?;
+        for (cpu, gpu, expected) in [
+            (Some(300), Some(300), 1000),
+            (Some(850), Some(300), 2400),
+            (Some(851), Some(300), 2400),
+            (None, Some(300), 2400),
+            (Some(cpu_return), Some(300), 2400),
+            (Some(cpu_return - 1), Some(300), 2100),
+            (Some(300), Some(boundary), 2400),
+            (Some(300), Some(boundary + 1), 2400),
+            (Some(300), None, 2400),
+            (Some(300), Some(gpu_return), 2400),
+            (Some(300), Some(gpu_return - 1), 2100),
+            (None, None, 2400),
+            (Some(300), Some(300), 1000),
+        ] {
+            assert_eq!(policy.rpm(Temperatures { cpu, gpu }), expected, "{pid:04X}");
+        }
+    }
+    Ok(())
+}
+
 struct State {
     speed: u8,
     mode: [u8; 2],
+    shared_mode: bool,
     adapter: [u8; 2],
     connected: bool,
     on: bool,
     foreign: bool,
     writes: Vec<Vec<u8>>,
     lost: usize,
+    rejected: usize,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             speed: 32,
             mode: [0; 2],
+            shared_mode: false,
             adapter: [18, 18],
             connected: false,
             on: true,
             foreign: false,
             writes: vec![],
             lost: 0,
+            rejected: 0,
         }
     }
 }
@@ -118,7 +199,15 @@ impl Transport for Device {
                 if b[10] == 7 {
                     assert!(state.connected && state.on && state.speed >= 48);
                 }
-                state.mode[usize::from(b[9] - 1)] = b[10];
+                // A matching external entry is simulated below. A rejected
+                // exit leaves the current selector in HyperBoost.
+                if b[10] == MODE || state.rejected != state.writes.len() + 1 {
+                    if state.shared_mode {
+                        state.mode.fill(b[10]);
+                    } else {
+                        state.mode[usize::from(b[9] - 1)] = b[10];
+                    }
+                }
             }
             (true, 0, 0xb7, 1) => r[8] = 1,
             (true, 0, 0xd7, 1) => r[8] = u8::from(state.on),
@@ -138,6 +227,13 @@ impl Transport for Device {
             state.writes.push([&b[6..8], &b[8..8 + n]].concat());
             if state.lost == state.writes.len() {
                 bail!("Lost acknowledgement")
+            }
+            if state.rejected == state.writes.len() {
+                // Reject the command. During entry a competing controller
+                // happens to supply the same value.
+                r[0] = 5;
+                self.reply = r;
+                return Ok(());
             }
         }
         r[0] = 2;
@@ -272,11 +368,58 @@ fn rejected_or_ambiguous_pair_never_writes() {
     }
 }
 #[test]
+fn checklist_separates_arrival_from_worker_checks_and_reports_the_last_verified_step() -> Result<()>
+{
+    for state in [
+        State {
+            foreign: true,
+            ..Default::default()
+        },
+        State {
+            connected: true,
+            ..Default::default()
+        },
+        State {
+            on: false,
+            ..Default::default()
+        },
+    ] {
+        let (mut blade, pad, state) = fixture(state);
+        let before = read_with(&mut blade, ac)?;
+        let rows = checks(blade.pid, Some(before), true, true, false);
+        assert!(rows[..4].iter().all(|(_, ok)| *ok == Some(true)));
+        assert!(rows[4..].iter().all(|(_, ok)| ok.is_none()));
+        let blocked = Setting {
+            adapter: None,
+            hyperboost_mismatch: true,
+            ..before
+        };
+        let rejected = checks(blade.pid, Some(blocked), true, false, false);
+        for i in [0, 1, 3] {
+            assert_eq!(rejected[i].1, Some(false));
+        }
+        let reason = prepared(&mut blade, pad).err().unwrap();
+        let expected = if state.borrow().on { POWER } else { FIRMWARE };
+        assert_eq!(
+            reason.to_string(),
+            format!("Last verified HyperBoost step · {expected}")
+        );
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn verified_pad_before_boost_and_return_to_auto_before_detach() -> Result<()> {
     let (mut blade, pad, state) = fixture(State::default());
     let mut rule = prepared(&mut blade, pad)?;
     let active = rule.begin(&mut blade, ac)?;
     assert_eq!(active.code, 7);
+    assert!(
+        checks(blade.pid, Some(active), true, true, true)
+            .into_iter()
+            .all(|(_, ok)| ok == Some(true))
+    );
     rule.release(&mut blade, ac)?;
     assert_eq!(
         state.borrow().writes,
@@ -301,7 +444,13 @@ fn lost_ack_never_replays_and_only_owned_settings_are_restored() -> Result<()> {
             ..Default::default()
         });
         let mut rule = prepared(&mut blade, pad)?;
-        assert!(rule.begin(&mut blade, ac).is_err());
+        let error = rule.begin(&mut blade, ac).unwrap_err();
+        let step = match lost {
+            1 => LIST,
+            2 => TARGET,
+            _ => REGISTER,
+        };
+        assert!(error.to_string().ends_with(step), "{error:#}");
         rule.release(&mut blade, ac)?;
         let state = state.borrow();
         assert_eq!(state.mode, [0; 2]);
@@ -311,6 +460,27 @@ fn lost_ack_never_replays_and_only_owned_settings_are_restored() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn rejected_hyperboost_writes_never_claim_a_matching_external_change() -> Result<()> {
+    for rejected in 1..=4 {
+        let (mut blade, pad, state) = fixture(State {
+            rejected,
+            ..Default::default()
+        });
+        let mut rule = prepared(&mut blade, pad)?;
+        assert!(rule.begin(&mut blade, ac).is_err());
+        let release = rule.release(&mut blade, ac);
+        let state = state.borrow();
+        assert_eq!(state.speed, 48, "rejected SET {rejected}");
+        assert_eq!(state.connected, rejected == 2);
+        assert_eq!(state.mode[0] == MODE, rejected >= 3);
+        assert_eq!(state.mode[1] == MODE, rejected == 4);
+        assert_eq!(state.writes.len(), rejected + usize::from(rejected >= 3));
+        assert_eq!(release.is_err(), rejected >= 2);
+    }
+    Ok(())
+}
+
 #[test]
 fn unplug_and_external_changes_do_not_leave_an_owned_boost_or_overwrite_new_values() -> Result<()> {
     for case in ["battery", "foreign", "changed", "off"] {
@@ -349,6 +519,31 @@ fn unplug_and_external_changes_do_not_leave_an_owned_boost_or_overwrite_new_valu
         }
         if case == "foreign" {
             assert_eq!(state.writes.iter().filter(|b| b[1] == 88).count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exiting_boost_preserves_another_fans_preset() -> Result<()> {
+    for shared_mode in [false, true] {
+        for changed in [0, 1] {
+            let (mut blade, pad, state) = fixture(State {
+                shared_mode,
+                ..Default::default()
+            });
+            let mut rule = prepared(&mut blade, pad)?;
+            rule.begin(&mut blade, ac)?;
+            rule.pad.set(1200)?;
+            state.borrow_mut().mode[changed] = 5;
+            let result = rule.release(&mut blade, ac);
+            let state = state.borrow();
+            assert_eq!(state.mode[changed], 5);
+            assert_eq!(state.mode[1 - changed], if shared_mode { MODE } else { 0 });
+            if shared_mode {
+                assert!(result.is_err());
+                assert_eq!(state.speed, 48);
+            }
         }
     }
     Ok(())
@@ -408,6 +603,45 @@ fn interrupted_entry_never_reduces_cooling_for_an_unowned_mode() -> Result<()> {
 }
 
 #[test]
+fn higher_pad_target_survives_either_sensor_loss_until_both_cool() -> Result<()> {
+    for cut_power in [false, true] {
+        let (mut blade, pad, state) = fixture(State {
+            speed: 54,
+            ..Default::default()
+        });
+        let mut boost = prepared(&mut blade, pad)?;
+        boost.begin(&mut blade, ac)?;
+        for (cpu, gpu) in [
+            (Some(900), Some(550)),
+            (None, Some(350)),
+            (Some(350), None),
+            (Some(750), Some(670)),
+        ] {
+            boost.follow(Temperatures { cpu, gpu })?;
+            assert_eq!(boost.target(), 2700);
+        }
+        assert!(
+            !state
+                .borrow()
+                .writes
+                .iter()
+                .any(|w| w.starts_with(&[13, 1]))
+        );
+        state.borrow_mut().on = !cut_power;
+        let cooled = boost.follow(Temperatures {
+            cpu: Some(350),
+            gpu: Some(350),
+        });
+        assert_eq!(cooled.is_err(), cut_power);
+        assert_eq!(boost.target(), if cut_power { 2700 } else { 1000 });
+        boost.release(&mut blade, ac)?;
+        assert_eq!(state.borrow().speed, 54);
+        assert_eq!(state.borrow().mode, [0; 2]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_higher_existing_target_is_not_reduced_during_entry_or_exit() -> Result<()> {
     let (mut blade, pad, state) = fixture(State {
         speed: 54,
@@ -422,5 +656,25 @@ fn a_higher_existing_target_is_not_reduced_during_entry_or_exit() -> Result<()> 
     let state = state.borrow();
     assert_eq!(state.speed, 54);
     assert_eq!(state.writes.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn a_rejected_boost_exit_cannot_retry_through_a_mirror() -> Result<()> {
+    for shared_mode in [false, true] {
+        let (mut blade, pad, state) = fixture(State {
+            shared_mode,
+            rejected: 5,
+            ..Default::default()
+        });
+        let mut rule = prepared(&mut blade, pad)?;
+        rule.begin(&mut blade, ac)?;
+        assert!(rule.release(&mut blade, ac).is_err());
+        let state = state.borrow();
+        assert_eq!(state.mode, [MODE, if shared_mode { MODE } else { 0 }]);
+        assert_eq!(state.speed, 48);
+        assert!(!state.connected);
+        assert_eq!(state.writes.len(), if shared_mode { 6 } else { 7 });
+    }
     Ok(())
 }

@@ -3,7 +3,7 @@
 use super::*;
 use sensitivity::LiveDpi;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Applied {
     name: String,
     slot: Option<u8>,
@@ -14,14 +14,69 @@ pub struct Applied {
     dpi: Option<LiveDpi>,
 }
 
+/// In-memory record of a previously verified manual activation. No new
+/// profile and no edited input can be substituted on a game handover.
+#[derive(Clone)]
+pub struct Suspended {
+    plan: Plan,
+    previous: Applied,
+}
+
+impl Suspended {
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    pub fn resume(&self, routes: &radio::Routes, selected: &Slot) -> Result<Applied> {
+        self.resume_while(routes, selected, || Ok(()))
+    }
+
+    /// A later user choice can cancel a return during the slot and
+    /// control reads. Check again before each live change.
+    pub fn resume_while(
+        &self,
+        routes: &radio::Routes,
+        selected: &Slot,
+        approved: impl Fn() -> Result<()>,
+    ) -> Result<Applied> {
+        approved()?;
+        let original = &self.previous;
+        let mut live = original.checked_target(&self.plan, routes, selected)?;
+        if let Some(dpi) = &original.dpi {
+            ensure!(
+                dpi.unchanged_baseline(&mut live.link)?,
+                "The active mouse profile changed"
+            );
+        }
+        let result = (|| {
+            if !self.plan.keys.is_empty() {
+                live.write_checked(
+                    self.plan.keys.clone(),
+                    &[],
+                    Some(&original.buttons),
+                    None,
+                    &approved,
+                )?;
+            }
+            if let Some(dpi) = &original.dpi {
+                live.guard()?;
+                dpi.reapply(&mut live.link, approved).context(Step::Dpi)?;
+            }
+            Ok(original.clone())
+        })();
+        result.map_err(|e| live.rollback(e))
+    }
+}
+
 fn change_dpi(
     link: &mut Link,
     slot: u8,
-    previous: Option<LiveDpi>,
+    key: Option<&Slot>,
+    previous: Option<&LiveDpi>,
     next: Option<[u16; 2]>,
 ) -> Result<Option<LiveDpi>> {
     if let Some(pair) = next {
-        let mut change = LiveDpi::apply(link, slot, pair)?;
+        let mut change = LiveDpi::apply_for(link, slot, key, pair)?;
         if let Some(old) = previous {
             change.inherit(old);
         }
@@ -34,6 +89,83 @@ fn change_dpi(
 }
 
 impl Applied {
+    fn checked_target(
+        &self,
+        plan: &Plan,
+        routes: &radio::Routes,
+        selected: &Slot,
+    ) -> Result<Active> {
+        ensure!(
+            plan.manual
+                .as_ref()
+                .is_some_and(|(name, slot)| name == &self.name && *slot == self.slot)
+                && self.slot == Some(selected.id)
+                && self.key.as_ref() == (selected.id > 1).then_some(selected)
+                && self.key == plan.expected_key
+                && self.plate == plan.plate
+                && self.driver != Some(true),
+            "The active local profile changed"
+        );
+        let link = radio::controls(plan.pid, routes)?;
+        let mut live = Active::overlay(link, self.slot, self.plate, None)?;
+        ensure!(
+            !live.driver && live.key == self.key,
+            "The active mouse profile changed"
+        );
+        live.guard()?;
+        Ok(live)
+    }
+
+    /// Capture only controls already active on the departing slot. A
+    /// different value means ownership was lost before the game began.
+    pub fn suspend(
+        &self,
+        plan: Plan,
+        routes: &radio::Routes,
+        selected: &Slot,
+    ) -> Result<Suspended> {
+        let mut live = self.checked_target(&plan, routes, selected)?;
+        let mut matched = BTreeMap::new();
+        let mut owned = 0;
+        for key in &plan.keys {
+            let target = Target {
+                pid: plan.pid,
+                id: key.id,
+                shift: key.shift,
+            };
+            let current = target.read(&mut live.link)?;
+            let (report, _) = key.report(&mut live.link, &mut matched, None)?;
+            ensure!(
+                key_action(current) == key_action(report),
+                "The assignment changed outside UnSynapsed"
+            );
+            if let Some(change) = self.buttons.iter().find(|c| c.target == target) {
+                ensure!(
+                    key_action(change.new) == key_action(report),
+                    "The active local profile changed"
+                );
+                change.check_original(&mut live.link)?;
+                owned += 1;
+            }
+        }
+        ensure!(
+            owned == self.buttons.len(),
+            "The active local profile changed"
+        );
+        ensure!(
+            match &self.dpi {
+                Some(dpi) => dpi.still_applied(&mut live.link, plan.dpi)?,
+                None => plan.dpi.is_none(),
+            },
+            "The active mouse profile changed"
+        );
+        live.guard()?;
+        Ok(Suspended {
+            plan,
+            previous: self.clone(),
+        })
+    }
+
     pub(super) fn changed_buttons(&self) -> usize {
         self.buttons.len()
     }
@@ -42,6 +174,25 @@ impl Applied {
     /// of unrelated live edits and DPI until the next profile selection.
     pub fn stored_button(&mut self, target: Target) {
         self.buttons.retain(|c| c.target != target);
+    }
+
+    /// The UI keeps the activation name across a local rename. The bank
+    /// underneath it can be replaced without changing either displayed name.
+    pub(in crate::catalog::buttons) fn check_edit(
+        &self,
+        link: &mut Link,
+        name: &str,
+        slot: Option<u8>,
+    ) -> Result<()> {
+        ensure!(
+            name == self.name && slot == self.slot,
+            "The active local profile changed"
+        );
+        ensure!(
+            self.key.as_ref().is_none_or(Slot::identifies_bank),
+            "The active profile was replaced"
+        );
+        check_bank(link, slot, self.key.as_ref(), self.driver)
     }
 
     // Save in Customize changes the active overlay. Advance its expected
@@ -53,11 +204,8 @@ impl Applied {
         edit: super::super::Edit,
         wheel: Option<&super::super::WheelReview>,
     ) -> Result<[u8; 7]> {
-        if self.slot != editor.observed().map(|(_, s)| s)
-            || edit.overlay.as_deref() != Some(self.name.as_str())
-            || edit.touches_turn()
-        {
-            return editor.checked_button(target, Some(edit), wheel);
+        if edit.overlay.is_none() || edit.touches_turn() {
+            return editor.button_for_profile(target, Some(edit), wheel, Some(self));
         }
         let old = edit.old;
         let mut change = match self
@@ -69,13 +217,13 @@ impl Applied {
             None => {
                 let (link, _) = editor.0.as_mut().context("Read controls first")?;
                 ensure!(
-                    link.pid == target.pid && Binding::from_report(&old).is_some(),
+                    link.pid == target.pid && target.can_restore(&old),
                     "Cannot restore the original button. Read it again."
                 );
                 Change::capture(link, target, old, old)?
             }
         };
-        change.new = editor.checked_button(target, Some(edit), wheel)?;
+        change.new = editor.button_for_profile(target, Some(edit), wheel, Some(self))?;
         self.buttons.retain(|c| c.target != target);
         if let Some(count) = side_plate(target.pid, target.id)
             && self.plate.replace(count) != Some(count)
@@ -94,6 +242,7 @@ impl Applied {
         slot: Option<u8>,
         plan: Plan,
         previous: Option<&Self>,
+        review: Option<&onboard::MacroPlan>,
     ) -> Result<Self> {
         let Plan {
             manual,
@@ -121,9 +270,10 @@ impl Applied {
             );
         }
         let previous = previous.filter(|s| s.slot == slot && s.key == key);
-        let old_dpi = previous.and_then(|s| s.dpi);
+        let old_dpi = previous.and_then(|s| s.dpi.as_ref());
         if keys.is_empty() && previous.is_none_or(|s| s.buttons.is_empty()) {
-            let dpi = change_dpi(&mut link, slot.unwrap_or(1), old_dpi, dpi).context(Step::Dpi)?;
+            let dpi = change_dpi(&mut link, slot.unwrap_or(1), key.as_ref(), old_dpi, dpi)
+                .context(Step::Dpi)?;
             return Ok(Self {
                 name,
                 slot,
@@ -160,11 +310,13 @@ impl Applied {
             focus: None,
             changed: vec![],
         };
-        let result = live.write(keys, &prior).and_then(|buttons| {
+        let changed = live.write_checked(keys, &prior, None, review, || Ok(()));
+        let result = changed.and_then(|buttons| {
             let dpi = change_dpi(
                 &mut live.link,
                 slot.unwrap_or(1),
-                previous.and_then(|s| s.dpi),
+                key.as_ref(),
+                previous.and_then(|s| s.dpi.as_ref()),
                 dpi,
             )
             .context(Step::Dpi)?;
@@ -191,7 +343,7 @@ impl Applied {
             expected_key: self.key.clone(),
             ..Plan::empty(pid)
         };
-        Self::select(link, self.slot, plan, Some(self))?;
+        Self::select(link, self.slot, plan, Some(self), None)?;
         Ok(())
     }
 }

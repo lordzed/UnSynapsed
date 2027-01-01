@@ -1,5 +1,7 @@
 //! Host-side lighting policies use only the live zone selector. Never cycle
 //! stored profile brightness on every motion event.
+mod charging;
+mod owner;
 use crate::link::commands as cmd;
 use crate::{
     activity::{self, Activity},
@@ -7,6 +9,7 @@ use crate::{
     model::*,
 };
 use anyhow::{Context, Result, ensure};
+pub(crate) use owner::Owner;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -41,8 +44,37 @@ pub enum PowerEvent {
     Unavailable,
 }
 
+/// Only what the docked mouse acknowledged before the host suspended.
+/// The charge indicator itself has no verified readback after USB sleeps.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SleepCheck {
+    pub slot: u8,
+    /// Scope the receipt to the bank that answered. Never include its
+    /// private identifier in the copied report.
+    pub identity: Option<[u8; 16]>,
+    pub pairing: Option<crate::pairing::Inventory>,
+    pub charging: bool,
+    /// Only count dark zones if every final brightness read succeeded.
+    pub zero_levels: Option<usize>,
+    pub checked: usize,
+    pub attempted: usize,
+    pub confirmed: usize,
+}
+
+impl SleepCheck {
+    /// A charging mouse can wake without moving to a new radio slot.
+    /// A different directory or a reused bank cannot inherit the reading.
+    pub fn matches(&self, bank: &Slot, dock: &crate::pairing::Inventory) -> bool {
+        bank.identifies_bank()
+            && self.slot == bank.id
+            && self.identity == bank.identity
+            && self.pairing.is_some_and(|old| old.same_pairing(dock))
+    }
+}
+
 #[derive(Default)]
 pub struct Lighting {
+    before_sleep: Option<SleepCheck>,
     sleeping: bool,
     waking_until: Option<Instant>,
     active: BTreeMap<Target, Rule>,
@@ -52,8 +84,9 @@ pub struct Lighting {
 struct Rule {
     scale: u8,
     options: LightOptions,
-    slot: u8,
+    owner: Owner,
     zones: BTreeMap<u8, Zone>,
+    charging: Option<charging::Effects>,
 }
 struct Zone {
     base: u8,
@@ -86,8 +119,9 @@ impl Rule {
     /// Check the target on the existing handle before every change. A
     /// charging mouse can answer lighting while its sensor reports no DPI.
     /// Only the base's own zone is independent of the mouse profile.
-    fn ready(&self, l: &mut Link, phase: Phase) -> Result<Ready> {
-        use crate::pairing::{Inventory, Status};
+    fn ready(&mut self, l: &mut Link, phase: Phase) -> Result<Ready> {
+        use crate::pairing::Status;
+        self.owner.connection(l)?;
         let dock = self.zones.contains_key(&DOCK_ZONE);
         if dock {
             ensure!(
@@ -97,7 +131,7 @@ impl Rule {
         }
         let mut state = Ready::Connected;
         let sensor = if l.pid == DOCK {
-            let awake = match Inventory::dock_mouse_status(l) {
+            let awake = match self.owner.dock_status(l) {
                 Err(_) if phase == Phase::Resume => return Ok(Ready::Unavailable),
                 Ok(Status::Awake) => true,
                 Ok(Status::Asleep) => false,
@@ -110,60 +144,87 @@ impl Rule {
             // Contact and charging are separate radio reports. With an
             // idle sensor, current can be reported before contact. Neither
             // substitutes for the pairing, slot and live zone checks.
-            if l.on_dock() == Some(true)
-                || ((!awake || phase != Phase::Normal) && matches!(l.charging(), Ok(true)))
-            {
+            let check_current = !awake
+                || phase != Phase::Normal
+                || self
+                    .charging
+                    .as_ref()
+                    .is_some_and(charging::Effects::active);
+            let docked = if check_current {
+                self.owner.on_charger(l)
+            } else {
+                l.on_dock() == Some(true)
+            };
+            if docked {
                 state = Ready::Docked;
                 Ok(())
             } else if awake {
-                l.verify_sensor()
+                // Charging can start while the sensor parks, after the
+                // first status check. Require fresh evidence before using
+                // the lighting endpoint without a DPI reading.
+                match l.verify_sensor() {
+                    Err(_) if self.owner.on_charger(l) => {
+                        state = Ready::Docked;
+                        Ok(())
+                    }
+                    sensor => sensor,
+                }
             } else {
                 return Ok(Ready::Unavailable);
             }
         } else {
             l.verify()
         };
-        match sensor.and_then(|_| l.slot()) {
+        match sensor.and_then(|_| self.owner.same_bank(l)) {
             Err(_) if phase == Phase::Resume => return Ok(Ready::Unavailable),
-            slot => ensure!(slot? == self.slot, "Onboard profile changed"),
+            same => ensure!(same?, "Lighting slot changed"),
         }
         Ok(state)
     }
 
-    fn change(&mut self, l: &mut Link, percent: u8, phase: Phase) -> Result<()> {
+    fn change(&mut self, l: &mut Link, percent: u8, phase: Phase) -> Result<Option<SleepCheck>> {
         self.scale = percent;
         let target = |z: &Zone| ((u16::from(z.base) * u16::from(percent) + 50) / 100) as u8;
         // A charge transition can reload the live base after display-off.
         // Suspend has one opportunity to check it before USB goes away.
         let recheck =
             phase == Phase::Suspend && l.pid == DOCK && !self.zones.contains_key(&DOCK_ZONE);
-        if !recheck && self.zones.values().all(|z| z.last == target(z)) {
-            return Ok(());
+        let masked = self
+            .charging
+            .as_ref()
+            .is_some_and(charging::Effects::active);
+        if !recheck && (!masked || percent == 0) && self.zones.values().all(|z| z.last == target(z))
+        {
+            return Ok(None);
         }
         let state = self.ready(l, phase)?;
         if matches!(state, Ready::Unavailable) {
-            return Ok(());
+            return Ok(None);
         }
         // Check every zone before changing any of them. Only accept the
-        // known pre-dim level on a docked mouse at the power transition.
+        // known pre-dim level on a docked mouse at the power transition
+        // or when releasing a verified mask after a delayed display wake.
         let mut reset = Vec::new();
         for (&id, z) in &self.zones {
             let level = match read(l, id) {
-                Err(_) if phase == Phase::Resume => return Ok(()),
+                Err(_) if phase == Phase::Resume => return Ok(None),
                 level => level?,
             };
-            if level != z.last
-                && matches!(state, Ready::Docked)
-                && phase != Phase::Normal
-                && level == z.base
-            {
-                reset.push(id);
+            if level == z.last {
                 continue;
             }
+            let known_base = matches!(state, Ready::Docked) && level == z.base;
+            let release = match (&self.charging, percent, z.last) {
+                (Some(c), 100, 0) if known_base && phase == Phase::Normal => {
+                    c.reloaded(l, id, level)?
+                }
+                _ => false,
+            };
             ensure!(
-                level == z.last,
+                known_base && (phase != Phase::Normal || release),
                 "Zone {id} was changed by another controller"
             );
+            reset.push(id);
         }
         for id in reset {
             if let Some(z) = self.zones.get_mut(&id) {
@@ -171,12 +232,41 @@ impl Rule {
             }
         }
         for (&id, z) in &mut self.zones {
+            // Return this effect immediately before raising its level.
+            // Keep the mask if the display is still asleep.
+            if percent != 0
+                && let Some(effects) = &mut self.charging
+                && let Err(e) = effects.restore(l, &mut self.owner, id, z.last)
+            {
+                // A refusal, lost restore or competing effect retires
+                // the entire zone. stop() may still recover its peers.
+                if !effects.owns(id) {
+                    self.zones.remove(&id);
+                }
+                return Err(e);
+            }
             let value = target(z);
             if value == z.last {
                 continue;
             }
+            // The earlier pass covered all zones. Another controller, a
+            // profile switch or a new radio child may have intervened.
+            ensure!(
+                read(l, id)? == z.last,
+                "Zone {id} was changed by another controller"
+            );
+            self.owner.verify(l)?;
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
-            let sent = cmd::BRIGHTNESS.write_on(l, tx, 3, &[0, id, value]);
+            let mut possible = false;
+            let sent = cmd::BRIGHTNESS.write_tracked_on(l, tx, &[0, id, value], &mut possible);
+            if !possible {
+                // A rejected wake must not be retried by stop(). For a
+                // refused dim, keep only an earlier verified override.
+                if value == z.base {
+                    self.zones.remove(&id);
+                }
+                return sent.map(|_| None);
+            }
             // Also verify a lost ACK. Restoration checks this exact
             // level again before touching an uncertain zone.
             z.last = value;
@@ -187,22 +277,66 @@ impl Rule {
                 anyhow::bail!("Brightness did not read back on zone {id}");
             }
         }
-        Ok(())
-    }
-    fn restore(mut self, l: &mut Link) -> Result<()> {
-        if self.zones.values().all(|z| z.last == z.base) {
-            return Ok(());
+        if !recheck {
+            self.owner.verify(l)?;
+            return Ok(None);
         }
+        self.sleep_check(l, state, true)
+    }
+    fn sleep_check(
+        &mut self,
+        l: &mut Link,
+        state: Ready,
+        mask: bool,
+    ) -> Result<Option<SleepCheck>> {
+        let bank = self
+            .owner
+            .bank
+            .as_ref()
+            .context("Check the active mouse profile")?;
+        let mut check = SleepCheck {
+            slot: bank.id,
+            identity: bank.identity,
+            pairing: self.owner.dock,
+            charging: matches!(state, Ready::Docked),
+            ..Default::default()
+        };
+        // Contact can start after a healthy DPI reading while the host
+        // dims the lights. Each eligible effect still needs its own check.
+        if mask
+            && let Some(effects) = &mut self.charging
+            && (check.charging || self.owner.on_charger(l))
+        {
+            check.charging = true;
+            effects.blank(l, &mut self.owner, &self.zones, &mut check);
+        }
+        // Charging can reload levels even after an acknowledged blackout.
+        // Missing a final level invalidates the entire count. We can still
+        // report effect confirmations if the original owner answers again.
+        check.zero_levels = self.zones.keys().try_fold(0, |count, &id| {
+            let level = read(l, id).ok()?;
+            Some(count + usize::from(level == 0))
+        });
+        if self.owner.verify(l).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(check))
+    }
+    fn restored(&self, id: u8, zone: &Zone) -> bool {
+        zone.last == zone.base && !self.charging.as_ref().is_some_and(|c| c.owns(id))
+    }
+
+    fn restore(mut self, l: &mut Link) -> Result<()> {
         // Restore unaffected zones even if another controller owns one now.
         let mut result = Ok(());
         for (id, zone) in std::mem::take(&mut self.zones) {
-            if zone.last == zone.base {
+            if self.restored(id, &zone) {
                 continue;
             }
             self.zones.insert(id, zone);
             if let Err(e) = self.change(l, 100, Phase::Normal) {
                 result = Err(e)
-            } else if self.zones[&id].last != self.zones[&id].base {
+            } else if !self.restored(id, &self.zones[&id]) {
                 result = Err(anyhow::anyhow!("Mouse unavailable • wake or reconnect"));
             }
             self.zones.clear();
@@ -218,7 +352,7 @@ impl Lighting {
         &mut self,
         l: &mut Link,
         t: Target,
-        scope: crate::brightness::Scope<'_>,
+        mut scope: crate::brightness::Scope<'_>,
         memory: &mut crate::brightness::Memory,
     ) -> Result<u8> {
         let slot = scope.slot.context("Check the active mouse profile")?;
@@ -233,23 +367,30 @@ impl Lighting {
             _ => anyhow::bail!("Wrong lighting connection"),
         };
         let mut rule = self.active.get_mut(&t);
+        let mut owner = match rule.as_ref() {
+            Some(r) => r.owner.clone(),
+            None => Owner::capture(l, t)?,
+        };
+        // A queued dial gesture addresses both outputs for one profile.
+        // Keep independent dock sleep rules independent of mouse banks.
+        if owner.bank.is_none() {
+            owner.bank = Some(l.mouse_key(slot)?);
+        }
+        scope.observe(owner.bank.as_ref(), owner.dock)?;
         let mut base = Vec::new();
         for &id in &ids {
             let raw = read(l, id)?;
             let n = if let Some(r) = rule.as_ref()
                 && let Some(z) = r.zones.get(&id)
             {
-                ensure!(
-                    r.slot == slot && z.last == raw,
-                    "The active lighting rule changed"
-                );
+                ensure!(z.last == raw, "The active lighting rule changed");
                 z.base
             } else {
                 raw
             };
             base.push((id, n));
         }
-        let result = memory.adjust(scope, None, &base, |id, before, next| {
+        let result = memory.adjust_live(scope, &base, |id, before, next, undo| {
             ensure!(l.slot()? == slot, "Mouse profile changed");
             let scale = rule
                 .as_ref()
@@ -259,12 +400,17 @@ impl Lighting {
             let current = read(l, id)?;
             let wanted = dim(next);
             ensure!(
-                current == dim(before) || current == wanted,
+                current == dim(before) || (undo && current == wanted),
                 "Brightness changed in another app"
             );
             if current != wanted {
+                owner.verify(l)?;
                 let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
-                let sent = cmd::BRIGHTNESS.write_on(l, tx, 3, &[0, id, wanted]);
+                let mut possible = false;
+                let sent = cmd::BRIGHTNESS.write_tracked_on(l, tx, &[0, id, wanted], &mut possible);
+                if !possible {
+                    return sent;
+                }
                 let readback = read(l, id);
                 if !matches!(readback,Ok(raw) if raw==wanted) {
                     sent?;
@@ -272,6 +418,7 @@ impl Lighting {
                     anyhow::bail!("Zone {id} did not confirm the new level");
                 }
             }
+            owner.verify(l)?;
             ensure!(l.slot()? == slot, "Mouse profile changed");
             if let Some(r) = rule.as_mut()
                 && let Some(z) = r.zones.get_mut(&id)
@@ -285,9 +432,14 @@ impl Lighting {
     }
 
     pub fn overriding(&self, target: Target) -> bool {
-        self.active
-            .get(&target)
-            .is_some_and(|rule| rule.scale != 100 || rule.zones.values().any(|z| z.base != z.last))
+        self.active.get(&target).is_some_and(|rule| {
+            rule.scale != 100
+                || rule.zones.values().any(|z| z.base != z.last)
+                || rule
+                    .charging
+                    .as_ref()
+                    .is_some_and(charging::Effects::active)
+        })
     }
     pub fn has_sessions(&self) -> bool {
         !self.active.is_empty()
@@ -346,6 +498,7 @@ impl Lighting {
         if !options.enabled(p.target) {
             return Ok(None);
         }
+        let mut owner = Owner::capture(l, p.target)?;
         let mut zones = BTreeMap::new();
         for &id in p.lights.keys() {
             if (id == DOCK_ZONE) != (p.target == Target::Dock) {
@@ -355,7 +508,7 @@ impl Lighting {
             zones.insert(id, Zone { base, last: base });
         }
         ensure!(!zones.is_empty(), "No live lighting zones were readable");
-        let slot = l.slot()?;
+        owner.verify(l)?;
         let a = if options.needs_activity() {
             activity::sample()
         } else {
@@ -370,12 +523,16 @@ impl Lighting {
         Ok(Some(Rule {
             scale: 100,
             options,
-            slot,
+            owner,
             zones,
+            charging: charging::Effects::prepare(l, p),
         }))
     }
     pub fn needs_sleep(&self) -> bool {
         self.active.values().any(|r| r.options.sleep_off)
+    }
+    pub fn before_sleep(&self) -> Option<SleepCheck> {
+        self.before_sleep
     }
 
     pub fn sleeping(&self, target: Target) -> bool {
@@ -392,8 +549,24 @@ impl Lighting {
         event: PowerEvent,
         before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
     ) -> Result<()> {
+        self.before_sleep = None;
         if !self.needs_sleep() {
             self.sleeping = false;
+            return Ok(());
+        }
+        // A resume and a fresh shutdown can arrive before one worker
+        // poll. Refresh only the evidence. A missed wake cannot authorize
+        // another blackout or prove that the previous write failed.
+        if self.sleeping && event == PowerEvent::Sleep {
+            if l.pid == DOCK
+                && let Some(r) = self
+                    .active
+                    .get_mut(&Target::Mouse)
+                    .filter(|r| r.options.sleep_off)
+                && let Ok(state @ (Ready::Docked | Ready::Connected)) = r.ready(l, Phase::Suspend)
+            {
+                self.before_sleep = r.sleep_check(l, state, false)?;
+            }
             return Ok(());
         }
         self.moved = None;
@@ -494,7 +667,7 @@ impl Lighting {
                 failure = Err(e);
                 continue;
             }
-            if let Err(e) = r.change(
+            match r.change(
                 l,
                 percent,
                 if sleeping {
@@ -505,8 +678,12 @@ impl Lighting {
                     Phase::Normal
                 },
             ) {
-                let _ = self.stop(l, target);
-                failure = Err(e).context("Lighting stopped. Check the current brightness");
+                Ok(Some(check)) => self.before_sleep = Some(check),
+                Ok(None) => (),
+                Err(e) => {
+                    let _ = self.stop(l, target);
+                    failure = Err(e).context("Lighting stopped. Check the current brightness");
+                }
             }
         }
         failure
@@ -550,6 +727,23 @@ mod tests {
             false,
             |_, _| Ok(()),
         )
+    }
+
+    impl Lighting {
+        // The first post-suspend display sample still says off. The next
+        // positive sample comes after the normal receiver recovery window.
+        pub(crate) fn late_display(&mut self, link: &mut Link, quit: bool) -> Result<()> {
+            self.active.get_mut(&Target::Mouse).unwrap().options.display = true;
+            self.sleeping = false;
+            self.waking_until = Some(Instant::now() + Duration::from_secs(15));
+            display(self, link, true)?;
+            self.waking_until = Some(Instant::now());
+            if quit {
+                self.stop(link, Target::Mouse)
+            } else {
+                display(self, link, false)
+            }
+        }
     }
 
     #[test]
@@ -607,6 +801,7 @@ mod tests {
             let seen = awake.clone();
             let mut l = crate::simulation::charging_dock(
                 move || (seen.get(), false, charge, 1),
+                false,
                 |_, _| Ok(()),
             );
             let mut rules = pair(&mut l)?;
@@ -616,6 +811,41 @@ mod tests {
             assert_eq!(read(&mut l, 4)?, if dark { 0 } else { 100 });
             assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
             rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            assert_eq!(read(&mut l, 4)?, 100);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn display_off_keeps_the_sleep_rule_when_current_precedes_dock_contact() -> Result<()> {
+        for charge in [0, 1, 2, 3, 4, 5, 6, 255] {
+            let mut l = crate::simulation::charging_dock(
+                move || (true, false, charge, 1),
+                true,
+                |_, _| Ok(()),
+            );
+            let mut rules = pair(&mut l)?;
+            rules
+                .active
+                .get_mut(&Target::Mouse)
+                .unwrap()
+                .options
+                .display = true;
+            let off = display(&mut rules, &mut l, true);
+            let charging = matches!(charge, 1 | 4 | 5);
+            assert_eq!(off.is_ok(), charging, "charge {charge}: {off:?}");
+            assert_eq!(rules.active.contains_key(&Target::Mouse), charging);
+            assert_eq!(read(&mut l, 4)?, if charging { 0 } else { 100 });
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            assert_eq!(
+                rules
+                    .before_sleep()
+                    .is_some_and(|s| s.charging && s.zero_levels == Some(1)),
+                charging
+            );
+            assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+            rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            display(&mut rules, &mut l, false)?;
             assert_eq!(read(&mut l, 4)?, 100);
         }
         Ok(())
@@ -759,7 +989,8 @@ mod tests {
         for id in [0xffffu16, 0x00a8, 0xabcd] {
             let [hi, lo] = id.to_be_bytes();
             let mut l = crate::simulation::dock([2, 0, hi, lo, 0, 255, 255]);
-            let mut rules = pair(&mut l)?;
+            assert!(pair(&mut l).is_err());
+            let mut rules = pair(&mut crate::simulation::mock(false))?;
             assert!(
                 rules
                     .power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))
@@ -783,7 +1014,8 @@ mod tests {
             Target::Dock,
             Rule {
                 scale: 100,
-                slot: 1,
+                charging: None,
+                owner: Owner::capture(&mut link, Target::Dock)?,
                 options: LightOptions {
                     display: true,
                     ..Default::default()
@@ -826,7 +1058,16 @@ mod tests {
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
             let mut rule = Rule {
                 scale: 100,
-                slot: 1,
+                charging: None,
+                owner: Owner::capture(
+                    &mut link,
+                    if id == DOCK_ZONE {
+                        Target::Dock
+                    } else {
+                        Target::Mouse
+                    },
+                )
+                .unwrap(),
                 options: LightOptions::default(),
                 zones: [(
                     id,
@@ -849,7 +1090,8 @@ mod tests {
         }
         let mut rule = Rule {
             scale: 100,
-            slot: 1,
+            charging: None,
+            owner: Owner::capture(&mut link, Target::Mouse).unwrap(),
             options: LightOptions::default(),
             zones: [(
                 4,

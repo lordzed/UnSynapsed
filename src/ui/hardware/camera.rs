@@ -4,10 +4,37 @@ use super::*;
 use crate::catalog::camera::{Dial, Feature, Framing, Picture, Property, STYLES, Unit, Views};
 use std::collections::BTreeMap;
 
-pub(super) fn merge(pid: u16, fields: &mut BTreeMap<String, Value>, live: Option<Value>) {
-    let Some(Value::Picture(mut pic)) = live else {
-        return;
+// Use example ranges only when the editor has no readings. A missing or
+// failed property in a live set must stay unknown.
+pub(super) fn merge_profile(
+    pid: u16,
+    fields: &mut BTreeMap<String, Value>,
+    views: Views,
+    readings: &[(Control, Result<Value, String>, Option<Value>)],
+) {
+    let (picture, framing) = if readings.is_empty() {
+        (Picture::draft(pid), Framing::draft(pid))
+    } else {
+        let mut values = readings.iter().filter_map(|(_, v, _)| v.as_ref().ok());
+        let picture = values.clone().find_map(|v| match v {
+            Value::Picture(pic) => Some(*pic),
+            _ => None,
+        });
+        let framing = values.find_map(|v| match v {
+            Value::Framing(f) => Some(*f),
+            _ => None,
+        });
+        (picture, framing)
     };
+    if let Some(pic) = picture {
+        merge_picture(pid, fields, pic);
+    }
+    if let Some(view) = framing.and_then(|base| views.active(base)) {
+        fields.insert(Property::View.label().into(), Value::Framing(view));
+    }
+}
+
+fn merge_picture(pid: u16, fields: &mut BTreeMap<String, Value>, mut pic: Picture) {
     let mut saved = false;
     for (p, base) in pic.parts() {
         let Some(&v) = fields.get(p.label()) else {
@@ -84,7 +111,7 @@ fn quality(ui: &mut Ui, d: &mut Dial) {
     }
     if auto {
         let template = *d;
-        power_presets(ui, &mut d.value, &[5, 7], |v| {
+        preset_choices(ui, &mut d.value, &[5, 7], |v| {
             notice(Feature::Compression.display(Dial {
                 value: v,
                 ..template
@@ -108,24 +135,31 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
         return;
     }
     if p == Property::Flicker {
-        ui.horizontal_wrapped(|ui| {
-            for v in d.min..=d.max {
-                let text = label(p, Dial { value: v, ..*d });
-                ui.selectable_value(&mut d.value, v, text);
-            }
+        let template = *d;
+        let choices: Vec<_> = (d.min..=d.max).collect();
+        preset_choices(ui, &mut d.value, &choices, |v| {
+            label(
+                p,
+                Dial {
+                    value: v,
+                    ..template
+                },
+            )
         });
         return;
     }
     if let Property::Isp(f @ crate::catalog::camera::Feature::Compensation) = p {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                Slider::new(&mut d.value, d.min..=d.max)
-                    .step_by(1.)
-                    .show_value(false),
-            );
+        if scaled_amount(
+            ui,
+            "exposure-compensation",
+            &mut d.value,
+            d.min..=d.max,
+            1,
+            (" EV", 1),
+            true,
+        ) {
             f.normalize(d);
-            ui.label(notice(f.display(*d)));
-        });
+        }
         return;
     }
     if let Property::Isp(f) = p
@@ -139,7 +173,7 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
         }
         let values = f.options(*d);
         let template = *d;
-        power_presets(ui, &mut d.value, &values, |v| {
+        preset_choices(ui, &mut d.value, &values, |v| {
             notice(f.display(Dial {
                 value: v,
                 ..template
@@ -151,6 +185,14 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
     if matches!(p, Property::LowLight | Property::Isp(_)) {
         let mut on = d.value == 1;
         master_switch(ui, header, &mut on, tr(p.label()));
+        if p == Property::Isp(Feature::ExposureLimit) {
+            caption(
+                ui,
+                tr(
+                    "Shutter Guard limits automatic exposure in bright light. The physical privacy cover works independently.",
+                ),
+            );
+        }
         d.value = i32::from(on);
         return;
     }
@@ -214,15 +256,16 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
     });
     let z = &mut v.axes[0];
     if z.min == 100 {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Zoom"));
-            ui.add(
-                Slider::new(&mut z.value, z.min..=z.max)
-                    .step_by(f64::from(z.step))
-                    .show_value(false),
-            );
-            ui.label(format!("{:.2}×", f64::from(z.value) / 100.));
-        });
+        ui.label(tr("Zoom"));
+        scaled_amount(
+            ui,
+            "camera-zoom",
+            &mut z.value,
+            z.min..=z.max,
+            z.step,
+            ("×", 2),
+            true,
+        );
     } else {
         dial(ui, Property::Zoom, z, None);
     }
@@ -239,8 +282,9 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             let travel = size * (1. - ratio);
             let track = r.shrink2(size * ratio * 0.5);
             if enabled
-                && (drag.clicked() || drag.dragged())
-                && let Some(pos) = drag.interact_pointer_pos()
+                && primary_pointer(&drag)
+                && (drag.clicked() || drag.dragged() || drag.drag_stopped())
+                && let Some(pos) = edit_position(&drag)
             {
                 let shift = pos - r.center();
                 let [_, x, y] = &mut v.axes;
@@ -272,7 +316,7 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             ui.vertical(|ui| {
                 caption(ui, trf!("Pan  {0}", notice(x.label())));
                 caption(ui, trf!("Tilt  {0}", notice(y.label())));
-                if small(ui, tr("Center")).clicked() {
+                if command(ui, tr("Center")).clicked() {
                     v.center();
                 }
             });
@@ -288,13 +332,12 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
 pub(super) fn editor(ui: &mut Ui, pid: u16, pic: &mut Picture) {
     let cur = pic.index(pid);
     let key = ui.id().with("last-custom");
-    let custom = ui.data_mut(|db| {
-        if cur == 4 {
-            db.insert_temp(key, *pic);
-        }
-        db.get_temp::<Picture>(key)
-            .filter(|v| v.same_range(*pic) && v.valid(pid))
-    });
+    if cur == 4 && RowGesture::held_start(ui).is_none() {
+        ui.data_mut(|db| db.insert_temp(key, *pic));
+    }
+    let custom = ui
+        .data(|db| db.get_temp::<Picture>(key))
+        .filter(|v| v.same_range(*pic) && v.valid(pid));
     ComboBox::from_id_salt("image-preset")
         .selected_text(tr(STYLES[cur]))
         .width(ui.available_width().min(230.))
@@ -338,12 +381,225 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, pic: &mut Picture) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_contrast_after_cancel_keeps_the_original_brightness() {
+        use crate::catalog::units::Unit;
+        use crate::ui::test_input::{drag, frame, key};
+        #[derive(Clone, Copy, Debug)]
+        enum Interrupt {
+            Escape,
+            Disable,
+            Hide,
+            Replace,
+            Refresh,
+            RefreshOnPress,
+            RefreshToLoaded,
+            SameReading,
+            Profile,
+        }
+        use Interrupt::*;
+        let pid = 0xe0c;
+        let c = Control::Camera(Property::Picture);
+        let drafts = PRODUCTS[&pid].controls.contains(&c);
+        assert_eq!(drafts, cfg!(any(windows, target_os = "linux")));
+        for (live, interrupt) in [
+            (true, Escape),
+            (true, Disable),
+            (true, Hide),
+            (true, Replace),
+            (true, Refresh),
+            (true, RefreshOnPress),
+            (true, SameReading),
+            (true, RefreshToLoaded),
+            (true, Profile),
+            (false, Escape),
+            (false, Disable),
+            (false, Hide),
+            (false, Profile),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+                let ctx = Context::default();
+                let (mut app, script) = App::scripted(&ctx);
+                let mut old = Picture::draft(pid).unwrap();
+                app.hardware.select(pid);
+                if live {
+                    app.hardware.connected.push(pid);
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"camera", 1));
+                    app.hardware
+                        .received(pid, Ok(vec![(c, Ok(Value::Picture(old)))]));
+                }
+                let mut before = app.library.clone();
+                let draw = |app: &mut App, events| {
+                    frame(&ctx, 460., events, |ui| {
+                        app.product_controls(ui, pid, Some((c.tab_for(pid), control_group(c))));
+                    })
+                };
+                let knob = |out: &FullOutput, n: usize| {
+                    out.shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Circle(c) if c.radius == 8. && c.fill == GREEN => Some(c.center),
+                            _ => None,
+                        })
+                        .nth(n)
+                };
+                let first = draw(&mut app, vec![]);
+                // Offline drafts come from the platform catalog. Exercise the
+                // simulated live readings even where the camera backend is absent.
+                if !live && !drafts {
+                    assert!(knob(&first, 0).is_none());
+                    assert!(script.next_request().is_none());
+                    return;
+                }
+                let rail = |out: &FullOutput, n| knob(out, n).expect("picture slider");
+                // A separate preview was already loaded before the gesture.
+                let mut prior = old;
+                prior.levels[2] = 91;
+                if live {
+                    app.hardware.readings[0].2 = Some(Value::Picture(prior));
+                } else {
+                    app.hardware
+                        .drafts
+                        .insert(setting_key(c), Value::Picture(prior));
+                }
+                let start = rail(&draw(&mut app, vec![]), 0);
+                let [hover, press, moved, release] =
+                    drag(start, start + vec2(50., 0.), PointerButton::Primary);
+                draw(&mut app, vec![hover, press]);
+                if !matches!(interrupt, RefreshOnPress) {
+                    let held = draw(&mut app, vec![moved]);
+                    assert!(rail(&held, 0).x > start.x + 20.);
+                }
+                assert_eq!(app.library, before);
+                assert!(script.next_request().is_none());
+                match interrupt {
+                    Escape => {
+                        draw(&mut app, vec![key(Key::Escape)]);
+                    }
+                    Disable => {
+                        frame(&ctx, 460., vec![], |ui| {
+                            ui.disable();
+                            app.product_controls(ui, pid, Some((c.tab_for(pid), control_group(c))));
+                        });
+                    }
+                    Hide => {
+                        frame(&ctx, 460., vec![], |_| {});
+                    }
+                    Profile => {
+                        before
+                            .products
+                            .entry(PRODUCTS[&pid].model)
+                            .or_default()
+                            .copy_active("Other".into(), false);
+                        app.commit_library(before.clone()).unwrap();
+                        prior = old;
+                    }
+                    SameReading => {
+                        app.hardware
+                            .received(pid, Ok(vec![(c, Ok(Value::Picture(old)))]));
+                        draw(&mut app, vec![release]);
+                        let Some((_, Job::Change(change), _)) = script.next_request() else {
+                            panic!("identical refresh dropped the drag");
+                        };
+                        assert_eq!(change.previous, Value::Picture(old));
+                        let Value::Picture(new) = change.next else {
+                            panic!()
+                        };
+                        assert_ne!(new.levels[0], old.levels[0]);
+                        assert_eq!(new.levels[2], prior.levels[2]);
+                        assert!(script.next_request().is_none());
+                        return;
+                    }
+                    Replace | Refresh | RefreshOnPress | RefreshToLoaded => {
+                        if matches!(interrupt, Replace) {
+                            app.hardware
+                                .arrivals
+                                .insert(pid, Unit::new(pid, b"camera", 2));
+                        }
+                        if matches!(interrupt, Replace | RefreshToLoaded) {
+                            old = prior;
+                        } else {
+                            old.levels[0] = 77;
+                        }
+                        app.hardware.readings.clear();
+                        app.hardware
+                            .received(pid, Ok(vec![(c, Ok(Value::Picture(old)))]));
+                        prior = old;
+                    }
+                }
+                draw(&mut app, vec![release]);
+                assert_eq!(app.library, before, "{interrupt:?}");
+                assert!(script.next_request().is_none());
+
+                let contrast = rail(&draw(&mut app, vec![]), 1);
+                for event in drag(contrast, contrast + vec2(45., 0.), PointerButton::Primary) {
+                    draw(&mut app, vec![event]);
+                }
+                let profiles = &app.library.products[&PRODUCTS[&pid].model];
+                let saved = &profiles.settings[&profiles.selected][&pid];
+                assert_ne!(saved["Contrast"], Value::Camera(old.levels[1]));
+                assert_eq!(saved["Brightness"], Value::Camera(old.levels[0]));
+                assert_eq!(saved["Saturation"], Value::Camera(prior.levels[2]));
+                if live {
+                    let Some((_, Job::Change(change), _)) = script.next_request() else {
+                        panic!("expected a camera change");
+                    };
+                    assert_eq!(change.previous, Value::Picture(old));
+                    let Value::Picture(new) = change.next else {
+                        panic!()
+                    };
+                    assert_eq!(new.levels[0], old.levels[0]);
+                    assert_eq!(new.levels[2], prior.levels[2]);
+                    assert_eq!(saved["Contrast"], Value::Camera(new.levels[1]));
+                }
+                assert!(script.next_request().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn only_primary_drag_moves_the_camera_view() {
+        let mut view = Framing::draft(0xe08).unwrap();
+        view.axes[0].value = 200;
+        crate::ui::test_input::assert_primary_drag(view, 2.7, vec2(25., 20.), |ui, v| {
+            framing(ui, v, Views::default())
+        });
+    }
+
+    #[test]
+    fn compensation_slider_keeps_the_camera_specific_ranges() {
+        let property = Property::Isp(Feature::Compensation);
+        for pid in [0xe08, 0xe0a, 0xe0b] {
+            let Some(Value::Optics(mut control)) = property.draft(pid) else {
+                panic!("missing compensation for {pid:04x}");
+            };
+            let before = control;
+            let ctx = Context::default();
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(420.);
+                dial(ui, property, &mut control, None);
+            });
+            assert_eq!(before, control);
+        }
+    }
+
     #[test]
     fn camera_settings_share_the_individual_controls_and_honor_live_limits() {
         let pid = 0xe0c;
         let draft = Picture::draft(pid).unwrap();
         let mut values = BTreeMap::from([("Brightness".into(), Value::Camera(96))]);
-        merge(pid, &mut values, Some(Value::Picture(draft)));
+        let failed = [(
+            Control::Camera(Property::Picture),
+            Err("Unavailable".into()),
+            None,
+        )];
+        merge_profile(pid, &mut values, Views::default(), &failed);
+        assert!(!values.contains_key("Image Preset"));
+        merge_profile(pid, &mut values, Views::default(), &[]);
         let Value::Picture(pic) = values["Image Preset"] else {
             panic!()
         };
@@ -364,9 +620,9 @@ mod tests {
         assert_eq!(saved["White Balance"], Value::Optics(warm.balance));
         let mut live = draft;
         live.balance.min += 100;
-        merge(pid, &mut saved, Some(Value::Picture(live)));
+        merge_picture(pid, &mut saved, live);
         assert_eq!(saved["Image Preset"], Value::Picture(live));
-        merge(pid, &mut saved, Some(Value::Picture(draft)));
+        merge_picture(pid, &mut saved, draft);
         assert_eq!(saved["Image Preset"], Value::Picture(warm));
     }
 }

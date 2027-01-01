@@ -12,12 +12,35 @@ mod menu;
 
 pub(super) const NAGA_BLE: u16 = 0x00e9;
 
+// Legacy links may have just a label. Never synthesize a new label for
+// links that already carry the firmware identity.
+pub(super) fn saved_slot(lib: &Library, group: profiles::Group, id: u8) -> Option<(&str, Slot)> {
+    // A dedicated mouse and its catalog BLE page can share a model ID.
+    // Their local links belong to different editors.
+    let model = match group {
+        profiles::Group::Dedicated(Target::Mouse) => {
+            return Some((lib.onboard.get(&id)?, lib.mouse_slot(id)?));
+        }
+        profiles::Group::Dedicated(_) => return None,
+        profiles::Group::Catalog(model) => model,
+    };
+    let set = lib.products.get(&model)?;
+    let name = set.onboard.get(&id)?;
+    let slot = set
+        .stored_slots
+        .get(&id)
+        .filter(|s| s.id == id)
+        .cloned()
+        .unwrap_or_else(|| Slot::named(id, if id == 1 { "Default" } else { name }));
+    Some((name, slot))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Manual,
     Shortcut(crate::studio::Output, String),
     Physical,
-    Reopen,
+    Reopen(crate::catalog::units::Unit),
     Game(String),
     Restore,
 }
@@ -31,6 +54,28 @@ pub(super) struct Selection {
     pub origin: Origin,
 }
 impl Selection {
+    pub(super) fn stored_label(&self) -> String {
+        trf!("Slot {0} · {1}", self.slot.id, self.name)
+    }
+
+    /// Bluetooth can confirm only a number. Pin a macro to the saved bank
+    /// as well, and repeat this lookup before sending the numbered choice.
+    pub(super) fn macro_slot<'a>(&'a self, lib: &'a Library) -> Option<(&'a Slot, Option<u16>)> {
+        if !onboard::bluetooth(self.pid) {
+            return Some((&self.slot, None));
+        }
+        let set = lib.products.get(&self.model)?;
+        let key = set.stored_slots.get(&self.slot.id)?;
+        // The dedicated mouse's USB banks belong to a separate editor.
+        // Older Bluetooth confirmations may have saved only "Profile N".
+        (self.model != WIRED
+            && set.onboard.get(&self.slot.id) == Some(&self.name)
+            && key.id == self.slot.id
+            && key.identifies_bank()
+            && (key.identity.is_some() || key.label == "Default"))
+            .then_some((key, Some(self.pid)))
+    }
+
     // Keep saved names and USB identities in game rules. Bluetooth replies
     // can confirm only a slot number, never the name or contents of a slot.
     pub(super) fn device_slot(&self) -> Slot {
@@ -51,10 +96,17 @@ struct Cycle {
     arrival: Option<crate::catalog::units::Unit>,
 }
 
+struct PendingSwitch {
+    selection: Selection,
+    // A late hardware reply still updates the observed slot. It cannot
+    // replace a newer profile choice saved for editing.
+    keep_editor: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     queue: VecDeque<Selection>,
-    active: Option<Selection>,
+    active: Option<PendingSwitch>,
     cycle: Option<Cycle>,
     scene: Option<(Selection, std::time::Instant)>,
     pub(super) observed: std::collections::BTreeMap<u16, u8>,
@@ -71,11 +123,25 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn cancel_game_switch(&mut self, applies: impl Fn(&Selection) -> bool) -> bool {
+        let automatic =
+            |s: &Selection| matches!(s.origin, Origin::Game(_) | Origin::Restore) && applies(s);
+        let queued = self.queue.len();
+        self.queue.retain(|s| !automatic(s));
+        if let Some(active) = &mut self.active
+            && automatic(&active.selection)
+        {
+            active.keep_editor = true;
+            return true;
+        }
+        self.queue.len() != queued
+    }
+
     // Only the local alias follows a rename. The worker's original name
     // identifies the live bank until the next confirmed activation.
-    pub(super) fn rename_local(&mut self, model: u16, old: &str, name: &str) {
+    pub(super) fn rename_local(&mut self, group: profiles::Group, old: &str, name: &str) {
         for (&pid, local) in &mut self.local {
-            if local == old && PRODUCTS.get(&pid).is_some_and(|p| p.model == model) {
+            if local == old && group.owns_connection(pid) {
                 name.clone_into(local);
             }
         }
@@ -87,13 +153,14 @@ impl State {
     }
     pub(super) fn cancel_replay(&mut self, pid: u16) {
         self.queue
-            .retain(|s| s.pid != pid || !matches!(s.origin, Origin::Reopen | Origin::Physical));
+            .retain(|s| s.pid != pid || !matches!(s.origin, Origin::Reopen(_) | Origin::Physical));
     }
     pub(super) fn observe(&mut self, pid: u16, id: u8, key: Option<Slot>) -> bool {
         let known = self.observed.contains_key(&pid);
         let changed =
             self.observed.insert(pid, id) != Some(id) || self.identities.get(&pid) != key.as_ref();
         if known && changed {
+            self.cancel_replay(pid);
             self.clear_local(pid);
         }
         if let Some(key) = key.filter(|k| k.id == id) {
@@ -113,7 +180,7 @@ impl State {
         self.observed.remove(&pid);
         self.identities.remove(&pid);
         self.queue.retain(|item| item.pid != pid);
-        if self.active.as_ref().is_some_and(|s| s.pid == pid) {
+        if self.active.as_ref().is_some_and(|s| s.selection.pid == pid) {
             self.active = None;
         }
         if self.scene.as_ref().is_some_and(|(s, _)| s.pid == pid) {
@@ -160,6 +227,10 @@ impl App {
                 self.info("Choose a stored profile before cycling.");
             }
         } else if let Some(first) = choices.first() {
+            if choices.iter().any(|s| s.pid != first.pid) {
+                self.info("The onboard profile is ambiguous.");
+                return;
+            }
             // A catalog page can be closed or monitoring another product.
             // Inspect the actual slot first. The switch will recheck it.
             let Some(unit) = self
@@ -183,6 +254,19 @@ impl App {
             self.info("Connect the device and store two profiles before cycling.");
         }
     }
+    // A discarded read still completes the initiating shortcut. Do not let
+    // the cycle remain busy or select a slot using a replacement's links.
+    pub(super) fn discard_profile_cycle(&mut self, request: Option<RequestId>) {
+        if self
+            .switching
+            .cycle
+            .take_if(|c| Some(c.request) == request)
+            .is_some()
+        {
+            self.info("The device or profile changed. Read controls again.");
+        }
+    }
+
     pub(super) fn finish_cycle(
         &mut self,
         pid: u16,
@@ -209,15 +293,19 @@ impl App {
             Ok(onboard::Response::Inventory(inv)) if inv.pid == pid && !inv.driver => {
                 self.switching
                     .observe(pid, inv.active, inv.key(inv.active).ok());
+                // A second route may have appeared during inspection. Let
+                // relative reject the full model's ambiguous list before
+                // checking that the result is still on the inspected route.
                 let choices = self
                     .stored_choices()
                     .into_iter()
-                    .filter(|s| s.pid == pid && s.model != WIRED)
+                    .filter(|s| PRODUCTS.get(&pid).is_some_and(|p| p.model == s.model))
                     .collect::<Vec<_>>();
                 if let Some(s) = inv
                     .key(inv.active)
                     .ok()
                     .and_then(|active| relative(&choices, active, backward))
+                    .filter(|s| s.pid == pid && s.model != WIRED)
                 {
                     self.request_switch(s);
                 } else {
@@ -234,9 +322,12 @@ impl App {
         if !self.online || profile.target != Target::Mouse {
             return None;
         }
-        let matches = |id: u8| self.library.onboard.get(&id) == Some(&profile.name);
-        let id = self
-            .current_mouse_slot()
+        self.mouse_slot_selection(self.mouse_profile_slot(&profile.name)?)
+    }
+    // The label and the action must agree when a profile has several copies.
+    pub(super) fn mouse_profile_slot(&self, name: &str) -> Option<u8> {
+        let matches = |id: u8| self.library.onboard.get(&id).is_some_and(|n| n == name);
+        self.current_mouse_slot()
             .filter(|s| {
                 matches(s.id)
                     && self
@@ -245,8 +336,7 @@ impl App {
                         .is_some_and(|saved| saved.matches(s))
             })
             .map(|s| s.id)
-            .or_else(|| self.library.onboard.keys().copied().find(|&id| matches(id)))?;
-        self.mouse_slot_selection(id)
+            .or_else(|| self.library.onboard.keys().copied().find(|&id| matches(id)))
     }
     pub(super) fn mouse_slot_selection(&self, id: u8) -> Option<Selection> {
         let name = self.library.onboard.get(&id)?;
@@ -293,16 +383,11 @@ impl App {
         {
             return None;
         }
-        let set = self.library.products.get(&p.model)?;
-        let name = set.onboard.get(&id)?;
+        let (name, saved) = saved_slot(&self.library, profiles::Group::Catalog(p.model), id)?;
         let slot = if onboard::bluetooth(p.pid) {
             Slot::named(id, &format!("Profile {id}"))
         } else {
-            set.stored_slots
-                .get(&id)
-                .filter(|s| s.id == id)
-                .cloned()
-                .unwrap_or_else(|| Slot::named(id, if id == 1 { "Default" } else { name }))
+            saved
         };
         Some(Selection {
             model: p.model,
@@ -372,10 +457,16 @@ impl App {
         let current = self.current_activation(&ticket);
         let failure = snapshot.save.filter(|r| r.failed());
         self.refresh_settings(snapshot, keys);
+        // The device has already replaced the previous live inputs. Keep the
+        // old editor local if the new draft or its saved selection has changed.
+        if self.live_mouse() {
+            self.preview_mouse = true;
+            self.writes.cancel_target(Target::Mouse);
+        }
+        self.switching.local.remove(&WIRED);
         if let Some(failed) = failure {
             // The worker may have installed only part of the live overlay.
             // Do not arm replay, change the selected profile or claim success.
-            self.switching.local.remove(&WIRED);
             self.writes = Default::default();
             self.activation_unconfirmed(failed);
             return;
@@ -391,6 +482,7 @@ impl App {
         }
         self.following_slot = false;
         self.preview_mouse = false;
+        self.verified_local_inputs(&ticket);
         self.remember_local_mouse(&ticket);
         // Local activation installed the inputs and active sensitivity. Take
         // unrelated settings from the read-back until their own edits resume.
@@ -612,7 +704,19 @@ impl App {
         if next != self.library && !self.update_library(next) {
             return false;
         }
+        if edit_locally {
+            // The saved selection also changes when its product page is
+            // closed. Cancel pending game returns before they can replace it.
+            self.games.manual(p.model);
+            self.switching.cancel_game_switch(|s| s.model == p.model);
+        }
         if !self.stop_playback(p.pid) {
+            return false;
+        }
+        if !edit_locally
+            && self.hardware.connected.contains(&p.pid)
+            && !self.select_local_playback(p.pid, name)
+        {
             return false;
         }
         if !edit_locally && self.hardware.connected.contains(&p.pid) && self.local_controls(p) {
@@ -643,10 +747,7 @@ impl App {
             && let Some(key) = self.library.mouse_slot(self.snap.slot)
             && let Some(p) = self.selected_profile(Target::Mouse)
             && let Some(live) = self.snap.hz
-            && self
-                .hardware
-                .mouse_rates(self.pid)
-                .contains(&p.rates(self.pid)[0])
+            && self.mouse_rates().contains(&p.rates(self.pid)[0])
             && (p.smart
                 || p.eco
                 || (self.snap.stored_hz.is_some()
@@ -664,25 +765,30 @@ impl App {
         }
     }
     pub(super) fn request_switch(&mut self, choice: Selection) {
-        self.resume.disconnect(choice.pid);
+        let manual = matches!(choice.origin, Origin::Manual | Origin::Shortcut(..));
+        self.supersede_switch(choice.pid, choice.model, manual);
+        self.switching.queue.push_back(choice);
+    }
+
+    pub(super) fn supersede_switch(&mut self, pid: u16, model: u16, manual: bool) {
+        self.resume.disconnect(pid);
         if self
             .switching
             .scene
             .as_ref()
-            .is_some_and(|(s, _)| s.model == choice.model)
+            .is_some_and(|(s, _)| s.model == model)
         {
             self.switching.scene = None;
         }
-        if matches!(choice.origin, Origin::Manual | Origin::Shortcut(..)) {
-            self.games.manual(choice.model);
-            self.studio.startup.remove(&Output::model(choice.model));
-            if choice.model == WIRED {
+        if manual {
+            self.games.manual(model);
+            self.studio.startup.remove(&Output::model(model));
+            if model == WIRED {
                 // The paired mouse and dock share the hardware slot.
                 self.studio.startup.remove(&Output::Dock);
             }
         }
-        self.switching.queue.retain(|s| s.model != choice.model);
-        self.switching.queue.push_back(choice);
+        self.switching.queue.retain(|s| s.model != model);
     }
     fn ticket(&self, s: &Selection) -> Option<Switch> {
         if self.hardware.inventory_failed() {
@@ -690,11 +796,14 @@ impl App {
         }
         let bluetooth = s.model == WIRED && s.pid == NAGA_BLE;
         let mouse = s.model == WIRED && !bluetooth;
-        let restoring = s.origin == Origin::Restore && s.from.is_some();
+        let restoring = s.origin == Origin::Restore;
         if bluetooth && (self.online || !self.hardware.connected.contains(&s.pid)) {
             return None;
         }
         let target = s.device_slot();
+        if restoring && (s.from.is_none() || !onboard::can_reselect(s.pid, &target)) {
+            return None;
+        }
         let saved_bluetooth = bluetooth
             && self.library.onboard.get(&s.slot.id) == Some(&s.name)
             && self.library.mouse_slot(s.slot.id).as_ref() == Some(&s.slot);
@@ -725,11 +834,33 @@ impl App {
             }
             None
         };
+        let overlay = if restoring && let Some(held) = self.games.pending_overlay(s.model) {
+            if self.switching.local.contains_key(&s.pid)
+                || self.switching.applied.contains_key(&s.pid)
+                || self.switching.identities.get(&s.pid) != s.from.as_ref()
+                || !self.current_overlay(held, s.pid)
+            {
+                return None;
+            }
+            Some(Box::new(held.clone()))
+        } else if matches!(s.origin, Origin::Game(_)) && !mouse && !bluetooth {
+            self.game_overlay(s.pid)
+        } else {
+            None
+        };
+        // Pin game switches to the observed source so a physical change
+        // can be reported before suspending any live controls.
+        let mut from = s.from.clone();
+        if matches!(s.origin, Origin::Game(_)) && !mouse && from.is_none() {
+            from = self.switching.identities.get(&s.pid).cloned();
+        }
         Some(Switch {
+            overlay,
             pid: s.pid,
             target,
-            from: s.from.clone(),
+            from,
             mouse,
+            temporary: matches!(s.origin, Origin::Game(_) | Origin::Restore),
             resume_only: s.origin == Origin::Physical,
             rule,
         })
@@ -804,7 +935,9 @@ impl App {
             return;
         }
         if let Some(s) = self.switching.queue.front()
-            && !self.games.still_requested(s)
+            && (!self.games.still_requested(s)
+                || !self.queued_game_slot_current(s)
+                || !self.current_reopen(s))
         {
             self.switching.queue.pop_front();
             return;
@@ -830,6 +963,9 @@ impl App {
             return;
         }
         let Some(ticket) = self.ticket(&s) else {
+            if s.origin == Origin::Restore {
+                self.games.end_return(s.model);
+            }
             if s.origin != Origin::Physical {
                 self.info("The profile or device changed. Choose a stored profile again.");
             }
@@ -845,18 +981,32 @@ impl App {
                     &s.name
                 }
             );
-            self.switching.active = Some(s);
+            self.switching.active = Some(PendingSwitch {
+                selection: s,
+                keep_editor: false,
+            });
+        } else if s.origin == Origin::Restore {
+            self.games.end_return(s.model);
         }
     }
     pub(super) fn switched(&mut self, result: Result<Switched, String>) {
-        let Some(s) = self.switching.active.take() else {
+        let Some(PendingSwitch {
+            selection: s,
+            keep_editor,
+        }) = self.switching.active.take()
+        else {
             return;
         };
-        let result = match result {
+        let returning =
+            s.origin == Origin::Restore && self.games.pending_overlay(s.model).is_some();
+        if s.origin == Origin::Restore {
+            self.games.end_return(s.model);
+        }
+        let mut result = match result {
             Ok(r) => r,
             Err(e) => {
                 self.msg = e.clone();
-                if !matches!(s.origin, Origin::Physical | Origin::Reopen) {
+                if !matches!(s.origin, Origin::Physical | Origin::Reopen(_)) {
                     self.info(e);
                 }
                 return;
@@ -888,7 +1038,24 @@ impl App {
         {
             self.studio.switching(s.model, s.pid);
         }
-        self.games.confirmed(&s, &result);
+        if let Some(overlay) = &result.overlay
+            && (keep_editor
+                || overlay.restored() != returning
+                || !self.current_overlay(overlay, s.pid))
+        {
+            overlay.revoke();
+            result.overlay = None;
+            result.warning = Some("The local profile changed. Go back and review it again.".into());
+        }
+        let resumed = result
+            .overlay
+            .as_ref()
+            .filter(|overlay| overlay.restored())
+            .and_then(|overlay| overlay.plan().selection())
+            .map(str::to_owned);
+        if !keep_editor {
+            self.games.confirmed(&s, &result);
+        }
         if matches!(s.origin, Origin::Manual | Origin::Shortcut(..)) {
             self.remember_stored(&s, result.selected.clone());
         }
@@ -913,18 +1080,37 @@ impl App {
                     && set.onboard.get(&s.slot.id) == Some(&s.name)
                     && set.entries.contains_key(&s.name)
                 {
-                    set.selected = s.name.clone();
-                    set.stored_slots.insert(s.slot.id, result.selected.clone());
+                    if !keep_editor {
+                        set.selected = s.name.clone();
+                    }
+                    // Keep the USB key in the confirmed return, but don't
+                    // upgrade one side of a legacy label-only game link.
+                    if !onboard::bluetooth(s.pid)
+                        && !matches!(s.origin, Origin::Game(_) | Origin::Restore)
+                    {
+                        set.stored_slots.insert(s.slot.id, result.selected.clone());
+                    }
+                }
+                if let Some(name) = &resumed
+                    && let Some(set) = next.products.get_mut(&s.model)
+                {
+                    set.selected.clone_from(name);
                 }
                 if next != self.library {
                     self.update_library(next);
                 }
-                if self.product.opened(s.pid) {
-                    self.product.preview = false;
+                if !keep_editor && self.product.opened(s.pid) {
+                    self.product.preview = resumed.is_some();
                     self.product.edit_locally = false;
                     self.product.selected_catalog_profile();
                 }
                 self.catalog_slot(s.pid, inv.active, inv.key(inv.active).ok());
+                // Slot observation clears the previous owner. Only the
+                // worker-confirmed live bank may follow that observation.
+                if let Some(name) = &resumed {
+                    self.switching.applied.insert(s.pid, name.clone());
+                    self.switching.local.insert(s.pid, name.clone());
+                }
                 self.polling_profile_selected(s.pid);
                 self.hardware.queue_read(s.pid);
             }
@@ -938,6 +1124,9 @@ impl App {
             },
             result.selected.id
         );
+        if let Some(name) = resumed {
+            self.msg = format!("{name} · Local profile active. Onboard profiles unchanged.");
+        }
         if let Some(warning) = result.warning {
             self.msg = warning.clone();
             self.info(warning);
@@ -959,6 +1148,72 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_superseded_activation_retires_the_previous_live_mouse() -> anyhow::Result<()> {
+        use crate::catalog::units::Unit;
+        use crate::worker::KeyRead;
+        use unsynapsed_engine::simulation::{mock_with_inventory, with_library_root};
+        let mut states = Vec::new();
+        for external in [false, true] {
+            let dir = tempfile::tempdir()?;
+            with_library_root(dir.path(), || -> anyhow::Result<()> {
+                let (mut app, script) = App::scripted(&Context::default());
+                app.test_desktop(&dir);
+                app.online = true;
+                app.pid = DOCK;
+                app.snap = mock_with_inventory().snapshot(false)?;
+                app.hardware
+                    .arrivals
+                    .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+                let mut library = app.library.clone();
+                for (name, dpi) in [("First", app.snap.dpi), ("Second", [1200; 2])] {
+                    let mut p = Profile {
+                        name: name.into(),
+                        ..Default::default()
+                    };
+                    p.stages[p.active] = dpi;
+                    library.profiles.push(p);
+                }
+                library.selected.insert(Target::Mouse, "First".into());
+                app.commit_library(library)?;
+                app.show_device_settings();
+                let first = app.local_mouse_request("First")?;
+                app.activated_mouse(first, app.snap.clone(), KeyRead::Unchanged);
+                assert!(app.live_mouse());
+                let approved = app.active_profiles().clone();
+                app.activate_mouse("Second");
+                let Some((id, Job::Activate(ticket, false), _)) = script.next_request() else {
+                    panic!("expected activation")
+                };
+                let mut changed = app.library.clone();
+                let second = changed.named_editor_mut(Target::Mouse, "Second")?;
+                second.stages[second.active] = [1800; 2];
+                if external {
+                    changed.save(route(app.pid).model, &app.library)?;
+                } else {
+                    app.commit_library(changed)?;
+                }
+                let mut snapshot = app.snap.clone();
+                snapshot.dpi = [1200; 2];
+                snapshot.save = Some(crate::device::SaveResult::Live);
+                script.deliver(
+                    Some(id),
+                    Reply::Activated(ticket, Box::new(snapshot), KeyRead::Unchanged),
+                );
+                app.replies();
+                assert_eq!(app.snap.dpi, [1200; 2]);
+                assert_eq!(app.library.selected[&Target::Mouse], "First");
+                states.push((app.live_mouse(), app.mouse_preview()));
+                assert!(!app.switching.local.contains_key(&WIRED));
+                assert!(*app.active_profiles() == approved);
+                assert!(script.next_request().is_none());
+                Ok(())
+            })?;
+        }
+        assert_eq!(states, [(false, true); 2]);
+        Ok(())
+    }
+
     #[test]
     fn a_live_local_profile_survives_reopening_the_card_until_a_physical_switch() {
         let mut app = App::workspace(&Context::default());
@@ -996,6 +1251,100 @@ mod tests {
             origin: Origin::Manual,
         }
     }
+    fn cycle_editor() -> (App, crate::worker::script::Script, onboard::Inventory) {
+        let (mut app, script) = App::scripted(&Context::default());
+        let pid = NAGA_V2;
+        let unit = crate::catalog::units::Unit::new(pid, b"mouse", 1);
+        app.hardware.arrivals.insert(pid, unit);
+        app.hardware.connected.push(pid);
+        app.hardware.inventory_current = true;
+        app.hardware.plates.insert(pid, 1);
+        let mut mock = unsynapsed_engine::simulation::mock_with_inventory();
+        mock.pid = pid;
+        let mut inv = onboard::inspect(&mut mock).unwrap();
+        inv.driver = false;
+        inv.slots.insert(2, "Work".into());
+        let set = app
+            .library
+            .products
+            .entry(PRODUCTS[&pid].model)
+            .or_default();
+        for id in [1, 2] {
+            let key = inv.key(id).unwrap();
+            set.entries.entry(key.label.clone()).or_default();
+            set.onboard.insert(id, key.label.clone());
+            set.stored_slots.insert(id, key);
+        }
+        (app, script, inv)
+    }
+
+    #[test]
+    fn cycling_rechecks_for_a_second_catalog_connection_before_and_after_inspection() {
+        let connect_receiver = |app: &mut App| {
+            let unit = crate::catalog::units::Unit::new(0x00a8, b"radio", 2);
+            app.hardware.connected.push(unit.pid);
+            app.hardware.arrivals.insert(unit.pid, unit);
+        };
+        for before in [false, true] {
+            let (mut app, script, inv) = cycle_editor();
+            if before {
+                connect_receiver(&mut app);
+            }
+            app.cycle_profiles(PRODUCTS[&NAGA_V2].model, false);
+            if !before {
+                let Some((request, Job::Memory(onboard::Request::Inspect(pid)), _)) =
+                    script.next_request()
+                else {
+                    panic!("Expected one inspection")
+                };
+                assert_eq!(pid, NAGA_V2);
+                connect_receiver(&mut app);
+                script.deliver(
+                    Some(request),
+                    Reply::Memory(pid, Ok(onboard::Response::Inventory(inv))),
+                );
+                app.replies();
+            }
+            assert!(script.next_request().is_none());
+            assert!(!app.switching_busy() && app.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn a_stale_cycle_inventory_cannot_choose_a_profile_for_a_new_plate() {
+        for replaced in [true, false] {
+            let (mut app, script, inv) = cycle_editor();
+            let pid = NAGA_V2;
+            let p = &PRODUCTS[&pid];
+            app.cycle_profiles(p.model, false);
+            let Some((id, Job::Memory(onboard::Request::Inspect(target)), _)) =
+                script.next_request()
+            else {
+                panic!("expected a scripted cycle read")
+            };
+            assert_eq!(target, pid);
+            if replaced {
+                app.hardware.plates.insert(pid, 2);
+                app.recheck_device_context();
+                app.hardware.plates.insert(pid, 1);
+            }
+            script.deliver(
+                Some(id),
+                Reply::Memory(pid, Ok(onboard::Response::Inventory(inv))),
+            );
+            app.replies();
+            assert!(app.switching.cycle.is_none() && app.pending.is_none());
+            assert!(script.next_request().is_none());
+            if replaced {
+                assert!(app.switching.queue.is_empty());
+                assert!(!app.switching.observed.contains_key(&pid));
+            } else {
+                assert_eq!(app.switching.queue[0].slot.id, 2);
+                assert_eq!(app.switching.observed[&pid], 1);
+            }
+        }
+    }
+
     #[test]
     fn disconnected_cycle_consumes_only_its_own_late_inventory() {
         let mut app = App::workspace(&Context::default());
@@ -1079,6 +1428,27 @@ mod tests {
         assert!(app.ticket(&choice).is_none());
     }
 
+    #[test]
+    fn dedicated_and_catalog_aliases_remain_separate_for_the_same_model() {
+        let mut lib = Library::default();
+        lib.onboard.insert(2, "USB".into());
+        let dedicated = profiles::Group::Dedicated(Target::Mouse);
+        let catalog = profiles::Group::Catalog(WIRED);
+        assert!(saved_slot(&lib, catalog, 2).is_none());
+        lib.products
+            .entry(WIRED)
+            .or_default()
+            .onboard
+            .insert(2, "BLE".into());
+        assert_eq!(
+            saved_slot(&lib, dedicated, 2),
+            Some(("USB", Slot::named(2, "USB")))
+        );
+        assert_eq!(
+            saved_slot(&lib, catalog, 2),
+            Some(("BLE", Slot::named(2, "BLE")))
+        );
+    }
     #[test]
     fn explicit_mouse_slot_beats_a_shared_name_and_stale_owners_never_queue_a_switch() {
         let mut app = App::workspace(&Context::default());

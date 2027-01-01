@@ -127,6 +127,137 @@ fn a_lighting_opt_out_preserves_the_nonlighting_part_of_a_reconnect() -> Result<
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+#[test]
+fn pending_sleep_preserves_non_lighting_settings_and_reports_deferred_rules() -> Result<()> {
+    use scenes::adaptive;
+    let unit = Unit::new(KEYBOARD, b"desk", 2);
+    let mut state = Session {
+        usb: vec![unit.pid],
+        arrivals: [(unit.pid, unit)].into(),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // An unrelated mouse already requested the shared logind delay.
+        let post = state.adaptive.simulate_power();
+        let (delay, _) = std::os::unix::net::UnixStream::pair()?;
+        post(Some(delay.into()));
+        state
+            .adaptive
+            .power_event(&mut state.panels, false, true, |_| {})?;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    state
+        .adaptive
+        .desktop_power_event(&mut state.panels, true, false, false)?;
+    assert!(state.adaptive.power_preparing());
+    for (mixed, skipped) in [(false, true), (true, true), (true, false)] {
+        let inspected = Rc::new(Cell::new(false));
+        let read = inspected.clone();
+        let links = mixed
+            .then(|| {
+                keyboard(2, 127, move |d| {
+                    assert!(d[7] >= 128, "SET during reconnect");
+                    // A mixed restore reads the device once to verify its profile.
+                    // The lighting-only case gets no simulated connection at all.
+                    if d[6..8] == [3, 0x80] {
+                        read.set(true);
+                    }
+                })
+            })
+            .into_iter()
+            .collect();
+        let mut job = restore_level(unit, mixed);
+        let Job::RestoreSettings(request) = &mut job else {
+            unreachable!()
+        };
+        if skipped {
+            request.rules.lighting = Some(adaptive::Settings {
+                profile: "Work".into(),
+                slot: request.rules.slot.clone(),
+                options: adaptive::Options {
+                    sleep: true,
+                    ..Default::default()
+                },
+            });
+        } else {
+            assert!(request.skip_lighting());
+        }
+        state.before_lighting_change(&job)?;
+        let reply =
+            with_control_links(links, || state.dispatch_editor(job, &|_| unreachable!()).0)?;
+        let Reply::SettingsRestored(u, result, None) = reply else {
+            panic!("Missing restore completion")
+        };
+        assert_eq!(u, unit);
+        assert_eq!(
+            result,
+            if skipped {
+                Err(LIGHTING_PAUSED.to_owned())
+            } else {
+                Ok(0)
+            }
+        );
+        assert_eq!(inspected.get(), mixed);
+        assert!(state.adaptive.status().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_brightness_rearms_only_the_same_panel_without_applying_a_draft() -> Result<()> {
+    use crate::catalog::WriteEvidence;
+    for (quick, slot) in [(true, 2), (false, 2), (true, 3)] {
+        let mut state = Session::default();
+        let link = |slot, level| {
+            keyboard(slot, level, |d| {
+                assert!(d[7] >= 128, "unexpected lighting SET")
+            })
+        };
+        with_control_links(
+            vec![link(2, 127), link(2, 90), link(slot, 91)],
+            || -> Result<()> {
+                let Reply::Controls(_, Ok(rows)) = state.dispatch(Job::Inspect(KEYBOARD))? else {
+                    panic!("Missing keyboard controls")
+                };
+                let values = rows
+                    .into_iter()
+                    .filter_map(|(c, v)| Some((c, v.ok()?)))
+                    .collect::<Vec<_>>();
+                let plan = Plan::build(KEYBOARD, &values, Some(56), None)?;
+                let control = plan.live_edits()[0].control;
+                // Another read observed a new level after the slider gesture began.
+                state.dispatch(Job::Inspect(KEYBOARD))?;
+                let job = if quick {
+                    Job::QuickLighting(plan)
+                } else {
+                    Job::Change(plan.live_edits()[0])
+                };
+                state.before_lighting_change(&job)?;
+                let switched = Cell::new(false);
+                let (reply, _, write) = state.dispatch_editor(job, &|reply| {
+                    assert!(matches!(reply, Reply::CatalogSlot(KEYBOARD, 3, _)));
+                    switched.set(true);
+                });
+                assert_eq!(write, Some(WriteEvidence::NotSent));
+                let Reply::RefreshedAfterError(KEYBOARD, rows, message) = reply? else {
+                    panic!("A stale gesture must leave the editor usable")
+                };
+                assert!(message.contains("Lighting changed since the last read"));
+                assert_eq!(switched.get(), slot != 2);
+                if slot == 2 {
+                    assert!(rows.contains(&(control, Ok(Value::Brightness(91)))));
+                } else {
+                    assert!(rows.is_empty());
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn opt_out_during_editor_preflight_cancels_direct_and_quick_lighting_writes() -> Result<()> {
     for quick in [false, true] {
@@ -162,18 +293,157 @@ fn opt_out_during_editor_preflight_cancels_direct_and_quick_lighting_writes() ->
 }
 
 #[test]
+fn keyboard_shortcuts_pin_the_direct_or_paired_usb_arrival() {
+    use crate::catalog::units::selected;
+    for (pid, master) in [(0x02b7, 0x02b7), (KEYBOARD, KEYBOARD), (0x025c, DOCK)] {
+        let unit = Unit::new(master, b"original", 1);
+        let mut state = Session {
+            usb: vec![master],
+            arrivals: BTreeMap::from([(master, unit)]),
+            ..Default::default()
+        };
+        if master != pid {
+            state.radios.insert(pid, master);
+        }
+        let request = |arrival| {
+            let job = Job::Backlight(
+                backlight::Request {
+                    pid,
+                    action: backlight::Action::Up,
+                    expected: None,
+                    identity: None,
+                },
+                ShortcutPress {
+                    at: DevicePress::Key(PressTime::now()),
+                    generation: 0,
+                },
+            );
+            assert_eq!(job.arrival_pid(), Some(pid));
+            assert_eq!(job.lighting_pid(None), Some(pid));
+            Request {
+                id: RequestId(1),
+                job,
+                arrival,
+            }
+        };
+        let current = request(state.arrival(pid));
+        assert!(state.current_request(&current));
+        on_unit(current.arrival, || assert_eq!(selected(), Some(unit)));
+        let rejected = |state: &Session, arrival| {
+            with_control_links(vec![], || {
+                assert!(
+                    state
+                        .preflight(request(arrival), (false, 0), &|_, reply| {
+                            assert!(matches!(reply, Reply::Backlight(p, Err(_)) if p == pid))
+                        })
+                        .is_none()
+                );
+            });
+        };
+        rejected(&state, None);
+        rejected(&state, Some(Unit::new(master, b"second", 1)));
+        state.usb.push(pid);
+        rejected(&state, Some(unit));
+        state.usb.pop();
+        state
+            .arrivals
+            .insert(master, Unit::new(master, b"original", 2));
+        rejected(&state, Some(unit));
+        state.arrivals.remove(&master);
+        rejected(&state, Some(unit));
+    }
+}
+
+#[test]
+fn a_power_change_during_the_last_keyboard_read_cancels_only_the_shortcut() -> Result<()> {
+    let unit = Unit::new(KEYBOARD, b"keyboard", 1);
+    for (identity, interrupted, opt_out) in [
+        (None, true, false),
+        (Some([2; 16]), true, false),
+        (Some([2; 16]), false, true),
+        (Some([2; 16]), false, false),
+    ] {
+        let mut state = Session::default();
+        state.usb.push(KEYBOARD);
+        state.arrivals.insert(KEYBOARD, unit);
+        let reads = Rc::new(Cell::new(0));
+        let writes = Rc::new(Cell::new(0));
+        let observed = reads.clone();
+        let sent = writes.clone();
+        let link = keyboard(2, 127, move |d| {
+            if d[6..10] == [15, 0x84, 2, 5] {
+                observed.set(observed.get() + 1);
+            } else if d[7] < 128 {
+                sent.set(sent.get() + 1);
+            }
+        });
+        let request = backlight::Request {
+            pid: KEYBOARD,
+            action: backlight::Action::Toggle,
+            expected: Some(2),
+            identity,
+        };
+        // Dispatch already began. A slow awake read can outlast the queue limit.
+        let press = DevicePress::Key((Instant::now() - Duration::from_secs(1)).into());
+        let job = Job::Backlight(
+            request,
+            ShortcutPress {
+                at: press,
+                generation: 7,
+            },
+        );
+        state.before_lighting_change(&job)?;
+        let current = reads.clone();
+        let revoked = state.lighting_revoked.clone();
+        let reply = on_unit(Some(unit), || {
+            with_control_links(vec![link], || {
+                state
+                    .dispatch_with_power(job, &|_| unreachable!(), move |received| {
+                        assert_eq!(received.at, press);
+                        assert_eq!(received.generation, 7);
+                        if opt_out {
+                            // The UI can revoke lighting while the listener is draining.
+                            revoked.store(true, Ordering::Release);
+                        }
+                        !interrupted || current.get() < 2
+                    })
+                    .0
+            })
+        })?;
+        let cancelled = interrupted || opt_out;
+        assert_eq!(writes.get(), usize::from(!cancelled));
+        assert_eq!(reads.get(), if cancelled { 2 } else { 3 });
+        assert!(
+            matches!(reply, Reply::Backlight(KEYBOARD, result) if result.is_err() == cancelled)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn opt_out_during_shortcut_read_cancels_the_toggle() -> Result<()> {
     let mut state = Session::default();
+    let unit = Unit::new(KEYBOARD, b"keyboard", 1);
     state.usb.push(KEYBOARD);
+    state.arrivals.insert(KEYBOARD, unit);
     let link = revoke_on_read(&state, Rc::new(Cell::new(true)));
-    let job = Job::Backlight(backlight::Request {
-        pid: KEYBOARD,
-        action: backlight::Action::Toggle,
-        expected: Some(2),
-    });
+    let job = Job::Backlight(
+        backlight::Request {
+            pid: KEYBOARD,
+            action: backlight::Action::Toggle,
+            expected: Some(2),
+            identity: None,
+        },
+        ShortcutPress {
+            at: DevicePress::Key(PressTime::now()),
+            generation: 0,
+        },
+    );
     state.before_lighting_change(&job)?;
-    let reply = with_control_links(vec![link], || {
-        state.dispatch_editor(job, &|_| unreachable!()).0
+    let reply = on_unit(Some(unit), || {
+        with_control_links(vec![link], || {
+            state.dispatch_editor(job, &|_| unreachable!()).0
+        })
     })?;
     assert!(state.lighting_revoked.load(Ordering::Acquire));
     assert!(matches!(reply, Reply::Backlight(KEYBOARD, Err(_))));

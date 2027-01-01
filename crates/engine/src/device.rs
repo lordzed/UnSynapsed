@@ -1,7 +1,8 @@
 pub mod feedback;
 pub use feedback::{Difference, SaveResult};
 mod flash;
-pub use flash::DeleteTicket;
+pub(crate) use flash::MacroStamp;
+pub use flash::{DeleteTicket, MacroMemory, MacroStorage};
 mod lights;
 mod local;
 pub use local::LocalState;
@@ -55,6 +56,9 @@ impl Snapshot {
     pub fn update_polling(&mut self, reading: Option<PollingReading>) {
         self.save = None;
         self.hz = reading.and_then(PollingReading::live).map(|rate| rate.hz);
+        if !matches!(self.hz, Some(125 | 500 | 1000 | 2000)) {
+            self.shared_2k_peer = None;
+        }
         self.shared_hz = match reading {
             Some(PollingReading::SharedDock(hz)) => {
                 self.stored_hz = None;
@@ -192,7 +196,7 @@ pub struct Snapshot {
     /// Active host threshold, which can differ from the one read from the mouse.
     pub cap_threshold: Option<u8>,
     pub battery: Option<u8>,
-    pub charging: bool,
+    pub charging: crate::catalog::Charge,
     pub slot: u8,
     pub named_slot: Option<Slot>,
     pub keys: Vec<u8>,
@@ -206,6 +210,8 @@ pub struct Snapshot {
     pub stored_hz: Option<u16>,
     /// Standard selector zero on a shared dock. Never a writable high-speed read.
     pub shared_hz: Option<u16>,
+    /// Keyboard sharing a verified high-speed receiver when this mouse was read.
+    pub shared_2k_peer: Option<u16>,
     pub hz: Option<u16>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,12 +260,8 @@ fn stage_data(slot: u8, p: &Profile) -> Vec<u8> {
     }
     out
 }
-pub use lights::{DockLight, effect_data};
+pub use lights::{DockGame, DockLight, effect_data};
 type KeyChange = (u16, [u8; 7], [u8; 7]);
-
-// A single assignment is a three-byte address and seven-byte action.
-// Only the separate button inventory command uses the full 80-byte payload.
-const ASSIGNMENT_SIZE: u8 = 10;
 
 pub enum MacroResolution {
     Ready,
@@ -275,7 +277,8 @@ pub struct PendingUpload {
 }
 #[derive(Default)]
 struct MacroPlan<'a> {
-    resolved: BTreeMap<String, u16>,
+    ids: Vec<u16>,
+    resolved: BTreeMap<String, (u16, flash::MacroStamp)>,
     missing: Vec<&'a Sequence>,
     retained: BTreeMap<String, Vec<u16>>,
 }
@@ -288,6 +291,26 @@ impl MacroPlan<'_> {
                 keep: self.retained.get(&seq.name).cloned().unwrap_or_default(),
             })
             .collect()
+    }
+
+    // Reconnect can bind an existing copy without entering the upload path.
+    fn bind(self, check: &mut ApplyCheck, p: &mut Profile) -> Result<()> {
+        ensure!(
+            self.missing.is_empty(),
+            "A macro needs an onboard copy. Review its button in Customize."
+        );
+        for (&key, binding) in &mut p.maps {
+            if binding.kind.is_macro() && binding.value == 0 {
+                binding.value = p
+                    .macro_names
+                    .get(&key)
+                    .and_then(|name| self.resolved.get(name))
+                    .map(|&(id, _)| id)
+                    .context("No confirmed onboard macro")?;
+            }
+        }
+        check.resolved_macros = self.resolved.into_values().collect();
+        Ok(())
     }
 }
 
@@ -349,21 +372,33 @@ impl Link {
         let pct = u16::from(raw) * 100;
         (((pct + 637) / 1275) * 5).clamp(5, 100) as u8
     }
-    pub(crate) fn charging(&mut self) -> Result<bool> {
-        Ok(match cmd::CHARGING.read(self, 2, &[0])?.as_slice() {
-            [0, 1 | 4 | 5] => true,
-            // No charge, charging failed, foreign object or charge limit.
-            [0, 0 | 2 | 3 | 6] => false,
-            _ => bail!("Invalid mouse charging status"),
-        })
+    fn read_charge(&mut self) -> Result<crate::catalog::Charge> {
+        Ok(crate::catalog::Charge::from_report(&cmd::CHARGING.read(
+            self,
+            2,
+            &[0],
+        )?))
     }
-    pub fn power(&mut self) -> Result<(u8, bool)> {
-        let charging = self.charging()?;
+    pub(crate) fn charging(&mut self) -> Result<bool> {
+        self.read_charge()?
+            .active()
+            .context("Invalid mouse charging status")
+    }
+    pub fn power(&mut self) -> Result<crate::catalog::Battery> {
+        let peer = self.io.paired_receiver();
+        let charging = self.read_charge().unwrap_or_default();
+        ensure!(
+            peer == self.io.paired_receiver(),
+            "Receiver changed. Refresh the device."
+        );
         let [0, level] = cmd::BATTERY.read(self, 2, &[0])?[..] else {
             bail!("Invalid mouse battery level");
         };
-        // Only full scale is 100%. The mouse can report 254 just off the pad.
-        Ok(((u16::from(level) * 100 / 255) as u8, charging))
+        ensure!(
+            peer == self.io.paired_receiver(),
+            "Receiver changed. Refresh the device."
+        );
+        Ok((crate::catalog::battery::percentage(level), charging))
     }
     /// Contact is a reason to refresh power, not proof of a charging current.
     /// The paired mouse answers 00/BB on its own transaction ID, not the base.
@@ -376,6 +411,36 @@ impl Link {
             _ => None,
         }
     }
+    pub fn switch_mouse_slot(&mut self, id: u8) -> Result<()> {
+        ensure!(
+            matches!(self.pid, WIRED | DONGLE | DOCK) && (1..=5).contains(&id),
+            "Invalid mouse slot"
+        );
+        self.switch_slot_on(MOUSE, id, Self::slot, "Profile switch")
+    }
+
+    /// An independent profile change can match our target. Only a submitted
+    /// SET with a lost acknowledgement can be recovered by a matching GET.
+    /// Earlier writes (including leaving driver mode) cannot prove submission.
+    pub(crate) fn switch_slot_on(
+        &mut self,
+        tx: u8,
+        id: u8,
+        read_slot: impl Fn(&mut Link) -> Result<u8>,
+        name: &str,
+    ) -> Result<()> {
+        let mut pending = false;
+        let lost = match cmd::ACTIVE_SLOT.write_tracked_on(self, tx, &[id], &mut pending) {
+            Ok(()) => None,
+            // A switch can lead to more writes. Do not turn a status
+            // response, including a timeout code, into permission for them.
+            Err(e) if !pending || e.is::<crate::link::DeviceStatus>() => return Err(e),
+            Err(e) => Some(e),
+        };
+        self.confirm(|l| Ok(read_slot(l)? == id), name)
+            .map_err(|e| lost.unwrap_or(e))
+    }
+
     pub fn confirm(&mut self, f: impl FnMut(&mut Link) -> Result<bool>, name: &str) -> Result<()> {
         self.confirm_value(name, true, f, |_| {
             format!("{name} was sent but read-back did not match.")
@@ -440,9 +505,11 @@ impl Link {
         Ok(data.get(1..1 + n).context("Truncated inventory")?.to_vec())
     }
     pub fn slot(&mut self) -> Result<u8> {
-        let n = cmd::ACTIVE_SLOT.byte(self, 1, &[], 0)?;
-        ensure!((1..=5).contains(&n), "Invalid slot");
-        Ok(n)
+        match cmd::ACTIVE_SLOT.read(self, 1, &[])?.as_slice() {
+            &[n @ 1..=5] => Ok(n),
+            [] => bail!("Missing field"),
+            _ => bail!("Invalid slot"),
+        }
     }
     /// V3 Smart Illumination Control is indexed by onboard profile.
     /// Device modes are half, quarter and off in that order.
@@ -499,7 +566,7 @@ impl Link {
         };
         let battery = self.power().map_or_else(
             |_| "Unavailable".into(),
-            |(n, charging)| format!("{n}%{}", if charging { " (charging)" } else { "" }),
+            |(n, charging)| crate::catalog::Value::Battery(n, charging).display(),
         );
         self.verify()?;
         ensure!(self.slot()? == slot, "Profile changed during read");
@@ -547,6 +614,9 @@ impl Link {
         });
         let p = &mut s.profile;
         if let Some(hz) = s.hz {
+            if self.pid == DOCK {
+                s.shared_2k_peer = self.shared_2k_peer(hz).ok().flatten();
+            }
             if self.polling_route().receiver_polling()
                 && s.slot != 0
                 && let Ok(saved) = self.rate_at(s.slot)
@@ -801,8 +871,7 @@ impl Link {
             let data = if a.kind == ActionKind::SavedSetting {
                 let slot = self.slot()?;
                 let saved = self.key(slot, key)?;
-                if ActionKind::from_report(&saved).is_some_and(ActionKind::is_macro) {
-                    let id = word(&saved, 2)?;
+                if let Some(id) = assigned_macro(&saved) {
                     ensure!(
                         macro_ids.contains(&id),
                         "Saved button {key} refers to missing macro slot {id}"
@@ -859,21 +928,7 @@ impl Link {
                 .all(|(_, old, _)| Binding::from_report(old).is_some()),
             "A stored button has an unrecognized assignment"
         );
-        let plan = self.plan_macros(p, local, false)?;
-        ensure!(
-            plan.missing.is_empty(),
-            "A macro needs an onboard copy. Review its button in Customize."
-        );
-        for (key, binding) in &mut p.maps {
-            if binding.kind.is_macro() {
-                binding.value = p
-                    .macro_names
-                    .get(key)
-                    .and_then(|name| plan.resolved.get(name))
-                    .copied()
-                    .context("No confirmed onboard macro")?;
-            }
-        }
+        self.plan_macros(p, local, false)?.bind(&mut check, p)?;
         let after = self.key_plan(check.destination(), p, false)?;
         ensure!(
             before
@@ -885,6 +940,49 @@ impl Link {
         self.commit_keys(&check, check.destination(), after)
     }
 
+    fn check_assignment_macros(
+        &mut self,
+        check: &ApplyCheck,
+        plan: &[KeyChange],
+    ) -> Result<BTreeMap<u16, flash::MacroStamp>> {
+        // Only an earlier confirmed write can be rolled back. A one-key
+        // repair can still replace an unreadable or dangling macro reference.
+        let previous = plan
+            .iter()
+            .rev()
+            .skip(1)
+            .filter_map(|(key, old, _)| assigned_macro(old).map(|id| (id, *key)))
+            .collect::<BTreeMap<_, _>>();
+        let mut originals = BTreeMap::new();
+        if !previous.is_empty() {
+            let listed = self.macro_ids()?;
+            for (id, key) in previous {
+                ensure!(
+                    listed.contains(&id),
+                    "Original macro for button {key} is missing or changed"
+                );
+                originals.insert(id, self.macro_stamp(id)?);
+            }
+        }
+        // Check all local macros before the first SET, even on unchanged
+        // buttons. The first changed key is checked in write_key itself.
+        let first = plan.first().and_then(|(_, _, next)| assigned_macro(next));
+        for (&id, &expected) in &check.resolved_macros {
+            if Some(id) == first {
+                continue;
+            }
+            let matches = match originals.get(&id) {
+                Some(&stamp) => stamp == expected,
+                None => self.matches_macro_stamp(id, expected)?,
+            };
+            ensure!(
+                matches,
+                "The profile or macro changed. Review this assignment again."
+            );
+        }
+        Ok(originals)
+    }
+
     fn commit_keys(
         &mut self,
         check: &ApplyCheck,
@@ -892,16 +990,24 @@ impl Link {
         mut plan: Vec<KeyChange>,
     ) -> Result<()> {
         plan.retain(|&(_, old, next)| key_action(old) != key_action(next));
-        check.verify_slot(self)?;
-        for (index, &(key, old, next)) in plan.iter().enumerate() {
-            if let Err(e) = self.write_key(check, destination, key, old, next, false) {
+        let originals = self.check_assignment_macros(check, &plan)?;
+        if plan.is_empty() && !check.resolved_macros.is_empty() {
+            check.verify(self)?;
+        } else {
+            check.verify_slot(self)?;
+        }
+        for (index, &change) in plan.iter().enumerate() {
+            if let Err(e) = self.write_key(check, destination, change, None) {
                 // A missing reply does not authorize a second SET. Restore
                 // only earlier changes we actually confirmed in this batch.
-                let mut message = format!("Button {key}: {e:#}");
+                let mut message = format!("Button {}: {e:#}", change.0);
                 for &(button, original, written) in plan[..index].iter().rev() {
-                    if let Err(reason) =
-                        self.write_key(check, destination, button, written, original, true)
-                    {
+                    if let Err(reason) = self.write_key(
+                        check,
+                        destination,
+                        (button, written, original),
+                        Some(&originals),
+                    ) {
                         message
                             .push_str(&format!("\nCould not restore button {button}: {reason:#}"));
                     }
@@ -915,15 +1021,38 @@ impl Link {
         &mut self,
         check: &ApplyCheck,
         destination: u8,
-        key: u16,
-        before: [u8; 7],
-        data: [u8; 7],
-        restoring: bool,
+        (key, before, data): KeyChange,
+        rollback: Option<&BTreeMap<u16, flash::MacroStamp>>,
     ) -> Result<()> {
-        check.verify(self)?;
+        let restoring = rollback.is_some();
         let stored = destination != 0;
         if stored {
+            // The inventory check also verifies the destination header.
+            check.verify_device(self)?;
             self.check_key_destination(destination, check)?;
+        } else {
+            check.verify(self)?;
+        }
+        if let Some(id) = assigned_macro(&data) {
+            // A previous SET and its readback may have outlasted the
+            // preflight check. Never rely on the number alone for rollback.
+            if let Some(originals) = rollback {
+                let unchanged = match originals.get(&id) {
+                    Some(&stamp) => {
+                        self.macro_ids()?.contains(&id) && self.matches_macro_stamp(id, stamp)?
+                    }
+                    None => false,
+                };
+                ensure!(
+                    unchanged,
+                    "Original macro for button {key} is missing or changed"
+                );
+            } else if let Some(&stamp) = check.resolved_macros.get(&id) {
+                ensure!(
+                    self.macro_ids()?.contains(&id) && self.matches_macro_stamp(id, stamp)?,
+                    "The profile or macro changed. Review this assignment again."
+                );
+            }
         }
         let sibling = stored
             .then(|| self.key(destination, key ^ 256))
@@ -937,9 +1066,14 @@ impl Link {
             "Assignment changed on the mouse. Refresh before retrying."
         );
         check.verify_profile(self)?;
-        let mut args = vec![destination, key as u8, (key >> 8) as u8];
-        args.extend(data);
-        let sent = cmd::ASSIGNMENT.write(self, ASSIGNMENT_SIZE, &args);
+        let mut args = [0; 10];
+        args[..3].copy_from_slice(&[destination, key as u8, (key >> 8) as u8]);
+        args[3..].copy_from_slice(&data);
+        let pending = std::cell::Cell::new(false);
+        let sent = self.set_button_report(&args, &pending);
+        if sent.is_err() && !pending.get() {
+            return sent;
+        }
         // A receiver can lose the acknowledgment after the mouse accepted
         // the action. Require an exact layer echo for live recovery. Stored
         // maps can echo the last written layer instead, so verify both.
@@ -974,27 +1108,26 @@ impl Link {
     }
     #[cfg(test)]
     pub fn resolve_macros(&mut self, p: &mut Profile, local: &[Sequence]) -> Result<()> {
-        let check = self.prepare_apply(Area::Keys, p)?;
-        self.prepare_assignments(&check, p, local)
+        let mut check = self.prepare_apply(Area::Keys, p)?;
+        self.prepare_assignments(&mut check, p, local)
     }
 
     // A zero ID denotes a local macro. The same resolution runs again after
     // confirmation, so a missing slot never authorizes an automatic upload.
     pub fn resolve_for_apply(
         &mut self,
-        check: &ApplyCheck,
+        check: &mut ApplyCheck,
         p: &mut Profile,
         local: &[Sequence],
         allow_upload: bool,
     ) -> Result<MacroResolution> {
         check.verify(self)?;
-        let slot = check.slot.context("Missing assignment profile")?;
         self.key_plan(check.destination(), p, true)?;
         let plan = self.plan_macros(p, local, false)?;
         if !plan.missing.is_empty() && !allow_upload {
             return Ok(MacroResolution::UploadRequired);
         }
-        self.resolve_plan(plan, slot, p)?;
+        self.resolve_plan(plan, check, p)?;
         Ok(MacroResolution::Ready)
     }
 
@@ -1005,81 +1138,73 @@ impl Link {
         review: bool,
     ) -> Result<MacroPlan<'a>> {
         p.device_keys_ready()?;
-        let wanted: std::collections::BTreeSet<_> = p.local_names().cloned().collect();
-        if wanted.is_empty() {
-            return Ok(MacroPlan::default());
-        }
-        let mut onboard = BTreeMap::new();
-        for id in self.macro_ids()? {
-            let name = self.macro_name(id)?;
-            if wanted.contains(&name) {
-                onboard.entry(name).or_insert_with(Vec::new).push(id);
+        let mut wanted = BTreeMap::new();
+        for name in p.local_names() {
+            if wanted.contains_key(name) {
+                continue;
             }
-        }
-        let mut resolved = BTreeMap::new();
-        let mut retained = BTreeMap::new();
-        let mut missing = vec![];
-        for name in wanted {
-            let mut choices = local.iter().filter(|s| s.name == name);
+            let mut choices = local.iter().filter(|s| s.name == *name);
             let seq = choices
                 .next()
                 .with_context(|| format!("Missing local macro “{name}”"))?;
             ensure!(choices.next().is_none(), "Duplicate local macro “{name}”");
             seq.encode()?;
-            if let Some(ids) = onboard.get(&name) {
-                let mut matched = None;
-                for &id in ids {
-                    if seq.matches_onboard(&self.read_macro(id)?) {
-                        matched = Some(id);
-                        break;
-                    }
-                }
-                if let Some(id) = matched {
-                    resolved.insert(name, id);
-                } else {
-                    ensure!(
-                        review,
-                        "“{name}” differs from the onboard copy. Review a save in Onboard profiles to keep both versions."
-                    );
-                    retained.insert(name, ids.clone());
-                    missing.push(seq);
+            wanted.insert(name.clone(), seq);
+        }
+        let mut plan = MacroPlan::default();
+        if wanted.is_empty() {
+            return Ok(plan);
+        }
+        // As on catalog routes, stop when all matches are verified. A
+        // later incomplete upload cannot affect an existing assignment.
+        plan.ids = self.macro_ids()?;
+        for &id in &plan.ids {
+            let name = self.macro_name(id)?;
+            let Some(seq) = wanted.get(&name) else {
+                continue;
+            };
+            if let Some(stamp) = self.matching_macro(id, seq)? {
+                wanted.remove(&name);
+                plan.retained.remove(&name);
+                plan.resolved.insert(name, (id, stamp));
+                if wanted.is_empty() {
+                    break;
                 }
             } else {
-                missing.push(seq);
+                plan.retained.entry(name).or_default().push(id);
             }
         }
-        Ok(MacroPlan {
-            resolved,
-            missing,
-            retained,
-        })
+        for (name, seq) in wanted {
+            ensure!(
+                review || !plan.retained.contains_key(&name),
+                "“{name}” differs from the onboard copy. Review a save in Onboard profiles to keep both versions."
+            );
+            plan.missing.push(seq);
+        }
+        Ok(plan)
     }
 
     fn resolve_plan(
         &mut self,
-        plan: MacroPlan<'_>,
-        slot: u8,
+        mut plan: MacroPlan<'_>,
+        check: &mut ApplyCheck,
         p: &mut Profile,
-    ) -> Result<BTreeMap<String, u16>> {
-        let MacroPlan {
-            mut resolved,
-            missing,
-            ..
-        } = plan;
-        let uploaded = self.upload_batch(&missing, slot)?;
-        for (seq, id) in missing.into_iter().zip(uploaded) {
-            resolved.insert(seq.name.clone(), id);
+    ) -> Result<()> {
+        let slot = check.slot.context("Missing assignment profile")?;
+        let uploaded = self.upload_batch(
+            &plan.missing,
+            slot,
+            check.identity.as_ref(),
+            Some(&plan.ids),
+        )?;
+        for (seq, found) in plan.missing.drain(..).zip(uploaded) {
+            plan.resolved.insert(seq.name.clone(), found);
         }
-        for (&key, binding) in &mut p.maps {
-            if binding.kind.is_macro() && binding.value == 0 {
-                binding.value = resolved[&p.macro_names[&key]];
-            }
-        }
-        Ok(resolved)
+        plan.bind(check, p)
     }
     pub fn prepare_assignments(
         &mut self,
-        check: &ApplyCheck,
+        check: &mut ApplyCheck,
         p: &mut Profile,
         local: &[Sequence],
     ) -> Result<()> {
@@ -1095,8 +1220,8 @@ impl Link {
     #[cfg(test)]
     pub fn apply(&mut self, area: Area, p: &Profile) -> Result<()> {
         let mut p = p.clone();
-        let check = self.prepare_apply(area, &p)?;
-        self.prepare_assignments(&check, &mut p, &[])?;
+        let mut check = self.prepare_apply(area, &p)?;
+        self.prepare_assignments(&mut check, &mut p, &[])?;
         self.apply_prepared(check, &p)
     }
 
@@ -1159,7 +1284,7 @@ impl Link {
         }
         if r.model.wireless && fields.sleep && word(&cmd::SLEEP.read(self, 2, &[])?, 0)? != p.sleep
         {
-            check.verify_slot(self)?;
+            check.verify_profile(self)?;
             cmd::SLEEP.write(self, 2, &p.sleep.to_be_bytes())?;
             self.confirm_setting("Sleep", |l| {
                 let actual = word(&cmd::SLEEP.read(l, 2, &[])?, 0)?;
@@ -1175,7 +1300,7 @@ impl Link {
                 "Unexpected battery threshold"
             );
             if current != [raw] {
-                check.verify_slot(self)?;
+                check.verify_profile(self)?;
                 cmd::LOW_POWER.write(self, 1, &[raw])?;
                 self.confirm_setting("Battery threshold", |l| {
                     let value = cmd::LOW_POWER.read(l, 1, &[])?;
@@ -1252,9 +1377,46 @@ mod tests {
             low: 10,
             ..Profile::default()
         };
-        assert_eq!(p.desired(Some(9), false, true, "GAME.exe"), 125);
-        assert_eq!(p.desired(Some(9), true, true, "game.exe"), 4000);
-        assert_eq!(p.desired(None, false, true, "other"), 1000);
+        assert_eq!(
+            p.desired(
+                Some(10),
+                crate::catalog::Charge::Unavailable,
+                true,
+                "game.exe"
+            ),
+            None
+        );
+        assert_eq!(
+            p.desired(
+                Some(11),
+                crate::catalog::Charge::Unavailable,
+                true,
+                "game.exe"
+            ),
+            Some(4000)
+        );
+        assert_eq!(
+            p.desired(
+                Some(9),
+                crate::catalog::Charge::Known(false),
+                true,
+                "GAME.exe"
+            ),
+            Some(125)
+        );
+        assert_eq!(
+            p.desired(
+                Some(9),
+                crate::catalog::Charge::Known(true),
+                true,
+                "game.exe"
+            ),
+            Some(4000)
+        );
+        assert_eq!(
+            p.desired(None, crate::catalog::Charge::Known(false), true, "other"),
+            Some(1000)
+        );
     }
 }
 #[cfg(test)]

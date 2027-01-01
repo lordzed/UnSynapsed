@@ -5,9 +5,7 @@ use crate::catalog::{Change, Control, Value};
 use crate::worker::{Inventory, script::Script};
 
 pub(in crate::ui) fn editor(ctx: &Context, dir: &tempfile::TempDir, unit: Unit) -> (App, Script) {
-    let mut app = App::workspace(ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(ctx);
     app.test_desktop(dir);
     script.deliver(
         None,
@@ -32,15 +30,14 @@ fn catalog_edits_pin_the_transport_and_cannot_approve_a_replacement() -> anyhow:
     };
 
     let dir = tempfile::tempdir()?;
-    let mut app = App::workspace(&Context::default());
+    let (mut app, script) = App::scripted(&Context::default());
     app.test_desktop(&dir);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
     for p in PRODUCTS.values().filter(|p| !p.dedicated()) {
         let pid = p.pid;
         let receivers = pairing::RECEIVERS
             .iter()
-            .filter_map(|&(id, _)| pairing::supports(id, pid).then_some(id));
+            .filter_map(|&(id, _)| pairing::supports(id, pid).then_some(id))
+            .chain(pairing::fixed_receiver(pid));
         for master in std::iter::once(pid).chain(receivers) {
             let receiver = (pid != master).then_some(master);
             let (first, replacement) = if p.bluetooth {
@@ -197,6 +194,88 @@ fn delayed_panel_cannot_approve_a_setting_after_the_slot_changes() {
             expected,
             "{observed:?}"
         );
+    }
+}
+
+#[test]
+fn a_saved_restore_stays_with_its_slot_when_one_profile_is_stored_twice() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let pid = 0x0228;
+    let unit = Unit::new(pid, b"keyboard", 1);
+    let (mut app, script) = editor(&ctx, &dir, unit);
+    let control = Control::Brightness {
+        tx: 0x1f,
+        extended: true,
+        zone: 5,
+    };
+    let change = Change {
+        pid,
+        control,
+        previous: Value::Brightness(127),
+        next: Value::Brightness(56),
+    };
+    let saved = Slot {
+        id: 2,
+        label: "Work".into(),
+        identity: Some([2; 16]),
+    };
+    let other = Slot {
+        id: 3,
+        label: "Work".into(),
+        identity: Some([3; 16]),
+    };
+    let set = app
+        .library
+        .products
+        .entry(PRODUCTS[&pid].model)
+        .or_default();
+    set.copy_active("Work".into(), false);
+    for slot in [&saved, &other] {
+        set.link_slot(slot.id, None, "Work".into());
+        set.stored_slots.insert(slot.id, slot.clone());
+    }
+    set.settings
+        .entry("Work".into())
+        .or_default()
+        .entry(pid)
+        .or_default()
+        .insert(crate::catalog::saved::setting_key(control), change.next);
+    let receipt = Edit::new(unit, "Work".into(), change)
+        .unwrap()
+        .pin(Some(saved.clone()))
+        .unwrap();
+    app.save_restore_settings(|book| receipt.confirm(&vec![(control, Ok(change.next))], book));
+    assert!(app.saved_settings(unit).is_some());
+
+    let replacement = Slot {
+        identity: Some([4; 16]),
+        ..saved.clone()
+    };
+    for slot in [&other, &replacement, &saved] {
+        // Even relinking a replacement bank to the same local profile
+        // does not transfer an earlier bank's restore receipt.
+        app.library
+            .products
+            .get_mut(&PRODUCTS[&pid].model)
+            .unwrap()
+            .stored_slots
+            .insert(slot.id, slot.clone());
+        app.switching.observe(pid, slot.id, Some(slot.clone()));
+        app.reconnect.selected(pid);
+        assert!(!app.catalog_inactive(pid, false));
+        assert_eq!(app.restore_review(pid).0.is_some(), slot == &saved);
+        app.poll_restores(&ctx);
+        if slot != &saved {
+            assert!(
+                script.next_request().is_none(),
+                "queued an old bank's settings"
+            );
+        } else {
+            assert!(
+                matches!(script.next_request(), Some((_, Job::RestoreSettings(_), Some(u))) if u == unit)
+            );
+        }
     }
 }
 

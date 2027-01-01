@@ -4,7 +4,12 @@ use super::{Flow, backend};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub mod automatic;
+#[cfg(any(windows, test))]
+mod hs80;
 pub mod pages;
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) mod reservation;
 pub mod routing;
 pub type Key = [u8; 32];
 pub const ROUTE: &str = "Sound\u{1f}Toggle PC Audio Devices\u{1f}Pair";
@@ -36,7 +41,7 @@ impl Pair {
     }
 }
 
-pub(super) fn key(id: &str) -> Key {
+pub(in crate::catalog) fn key(id: &str) -> Key {
     let hash = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
     hash.as_ref().try_into().expect("SHA256 result length")
 }
@@ -70,6 +75,7 @@ pub struct Output {
     pub key: Key,
     pub pid: Option<u16>,
     pub label: String,
+    pub blade: Option<(u16, super::surround::blade::Port)>,
 }
 pub struct List {
     pub available: Vec<Output>,
@@ -85,6 +91,11 @@ impl List {
             .find(|o| o.key == k)
             .map_or(fallback, |o| &o.label)
     }
+    /// Preview the same choice a press would make in this snapshot.
+    /// The worker always resolves a fresh list before switching.
+    pub fn target_label(&self, action: Action) -> Option<&str> {
+        Some(&self.available.get(self.target(action).ok()?)?.label)
+    }
     fn target(&self, action: Action) -> Result<usize> {
         let outputs = &self.available;
         ensure!(outputs.len() > 1, "Connect another playback device.");
@@ -99,8 +110,24 @@ impl List {
         let count = outputs.len();
         // In the desktop picker, Cycle up moves toward the preceding row.
         Ok(match action {
-            Action::CycleUp => (current + count - 1) % count,
-            Action::CycleDown => (current + 1) % count,
+            Action::CycleUp | Action::CycleDown => {
+                let step = if action == Action::CycleUp {
+                    count - 1
+                } else {
+                    1
+                };
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    (1..count)
+                        .map(|i| (current + step * i) % count)
+                        .find(|&i| !reservation::app_mic(outputs[i].key))
+                        .context(reservation::BUSY)?
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    (current + step) % count
+                }
+            }
             Action::Speaker(pair) => {
                 ensure!(
                     pair.active(self),
@@ -118,6 +145,30 @@ impl List {
 
 type Render = (String, String, Option<u16>);
 pub type Endpoints = (String, Vec<Render>);
+
+#[cfg(not(windows))]
+pub(super) type UnverifiedEndpoints = (Endpoints, BTreeSet<String>);
+
+// Keep every endpoint in the system list, including another headset that
+// happens to be the default. A numbered editor may claim a matching USB
+// model as its own only if the exact Core Audio UID belongs to this arrival.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn core_audio_pid(
+    model: &str,
+    uid: &str,
+    parent: impl FnOnce(&str) -> Option<crate::catalog::units::Unit>,
+) -> Option<u16> {
+    let model = model.to_ascii_uppercase();
+    let (_, suffix) = model.rsplit_once(":1532:")?;
+    let pid = u16::from_str_radix(suffix, 16).ok()?;
+    if let Some(unit) = crate::catalog::units::selected()
+        && unit.pid == pid
+        && (unit.bluetooth || parent(uid) != Some(unit))
+    {
+        return None;
+    }
+    Some(pid)
+}
 
 // Reserve literal names first, including names such as "Headset (2)".
 // Stable IDs decide which duplicate gets a suffix across rescans. Sort
@@ -150,6 +201,16 @@ pub(super) fn distinguish_labels<'a, K: Ord>(entries: impl Iterator<Item = (K, &
     }
 }
 
+// Linux audio servers may use the node identifier (often including a
+// serial number) as a fallback. Never save that as a priority label.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn node_description(id: &str, description: Option<&str>) -> String {
+    description
+        .filter(|label| label.trim() != id)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     ensure!(
         (1..=1024).contains(&devices.len()),
@@ -170,15 +231,18 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
             .filter(|c| !c.is_control())
             .take(160)
             .collect::<String>();
-        let label = if name.is_empty() {
+        let name = if name.is_empty() {
             "Audio device".to_string()
         } else {
             name
         };
+        // The same physical headset can expose independent Game and Chat
+        // endpoints. Keep OS names (including user renames) for every picker.
         available.push(Output {
             key: k,
-            label,
+            label: name,
             pid: *pid,
+            blade: None,
         });
     }
     ensure!(
@@ -195,11 +259,45 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
 }
 
 pub fn run(action: Option<Action>) -> Result<List> {
-    execute(
+    let mut list = execute(
         action,
         || backend::endpoints(Flow::Playback),
-        |from, to| backend::switch_endpoint(Flow::Playback, from, to),
-    )
+        |from, to| switch(Flow::Playback, from, to),
+    )?;
+    super::surround::blade::annotate(&mut list);
+    Ok(list)
+}
+
+// Playback shortcuts and stand events run on different threads. Check the
+// actual target even if a mic session began after the picker was drawn.
+fn switch(flow: Flow, from: &str, to: &str) -> Result<()> {
+    switch_if(flow, from, to, routing::Roles::FollowLinked, &|| true).map(|_| ())
+}
+
+fn switch_if(
+    flow: Flow,
+    from: &str,
+    to: &str,
+    roles: routing::Roles,
+    current: &impl Fn() -> bool,
+) -> Result<routing::Roles> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let _target = reservation::switch(flow, key(to))?;
+    let check = || -> Result<()> {
+        ensure!(current(), "Audio device scan interrupted.");
+        Ok(())
+    };
+    check()?;
+    #[cfg(windows)]
+    {
+        backend::switch_endpoint(flow, from, to, roles, check)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = roles;
+        backend::switch_endpoint(flow, from, to, check)?;
+        Ok(routing::Roles::PrimaryOnly)
+    }
 }
 
 fn execute(
@@ -234,6 +332,42 @@ mod tests {
                 .to_vec(),
         )
     }
+    #[test]
+    fn audio_endpoint_names_keep_roles_and_user_renames() -> Result<()> {
+        let rows = [
+            ("1", "Game", Some(0x568)),
+            ("2", "Chat", Some(0x568)),
+            ("3", "Speakers (CORSAIR HS80 MAX WIRELESS)", None),
+            ("4", "Desk", Some(0x568)),
+        ];
+        let list = describe(&(
+            "1".into(),
+            rows.map(|(id, label, pid)| (id.into(), label.into(), pid))
+                .to_vec(),
+        ))?;
+        for (id, name, _) in rows {
+            assert_eq!(list.label(key(id)), name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_labels_never_copy_the_raw_node_fallback() -> Result<()> {
+        let raw = "alsa_output.usb-Generic_AUDIO_SERIAL_12345-00.analog-stereo";
+        let devices = describe(&(
+            raw.into(),
+            vec![
+                (raw.into(), node_description(raw, Some(raw)), None),
+                ("other".into(), node_description("other", None), None),
+            ],
+        ))?;
+        assert_eq!(devices.label(key(raw)), "Audio device");
+        assert_eq!(devices.label(key("other")), "Audio device (2)");
+        let rule = automatic::Entry::from(&devices.available[0]);
+        assert!(!serde_json::to_string(&rule)?.contains("SERIAL_12345"));
+        Ok(())
+    }
+
     #[test]
     fn duplicate_picker_labels_reserve_literal_suffixes_and_survive_reordering() -> Result<()> {
         let mut devices = speakers();
@@ -299,6 +433,28 @@ mod tests {
         assert!(describe(&source).is_err());
         Ok(())
     }
+    #[test]
+    fn source_click_preview_and_press_skip_disconnected_outputs_in_live_order() -> Result<()> {
+        use std::cell::RefCell;
+        let mut before = speakers();
+        let action = Action::CycleDown;
+        let shown = describe(&before)?;
+        assert_eq!(shown.target_label(action), Some("Headset"));
+        before.1.remove(1);
+        let devices = RefCell::new(before);
+        let scan = || Ok(devices.borrow().clone());
+        let after = execute(Some(action), scan, |from, to| {
+            assert_eq!((from, to), ("A", "C"));
+            devices.borrow_mut().0 = to.into();
+            Ok(())
+        })?;
+        assert_eq!(after.target_label(action), Some("Screen"));
+        devices.borrow_mut().1.remove(0);
+        assert!(describe(&scan()?)?.target_label(action).is_none());
+        assert!(execute(Some(action), scan, |_, _| panic!("no other output")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn playback_lists_are_read_only_and_commands_verify_the_result() -> Result<()> {
         use std::cell::RefCell;

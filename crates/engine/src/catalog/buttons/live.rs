@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 mod manual;
 mod reconnect;
 mod upload;
-pub use manual::Applied;
+pub use manual::{Applied, Suspended};
 pub use reconnect::ConfirmedButton;
 pub use upload::Activation;
 
@@ -50,6 +50,41 @@ struct Key {
     input: String,
     label: String,
     action: Output,
+}
+impl Key {
+    // The ID is resolved against a verified existing body on this mouse.
+    // Neither foreground activation nor a guarded return can upload it.
+    fn report(
+        &self,
+        link: &mut Link,
+        matched: &mut BTreeMap<String, onboard::ResolvedMacro>,
+        review: Option<&onboard::MacroPlan>,
+    ) -> Result<([u8; 7], Option<onboard::ResolvedMacro>)> {
+        match &self.action {
+            Output::Encoded(bytes) => Ok((*bytes, None)),
+            Output::Macro { binding, sequence } => {
+                let resolved = if let Some(&known) = matched.get(&sequence.name) {
+                    known
+                } else {
+                    let found = super::onboard(link, sequence, review)
+                        .context(Step::Macro)?
+                        .context(Step::Macro)
+                        .with_context(|| format!(
+                            "“{}” needs an onboard copy. Save its button in Customize to review the upload.",
+                            sequence.name
+                        ))?;
+                    matched.insert(sequence.name.clone(), found);
+                    found
+                };
+                let report = Binding {
+                    value: resolved.id,
+                    ..binding.clone()
+                }
+                .encode()?;
+                Ok((report, Some(resolved)))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -247,8 +282,9 @@ impl Plan {
                     && match binding.kind {
                         ActionKind::DpiClutch => {
                             defaults::menu(p.model, &b.id).is_some_and(|m| m.offers(binding.kind))
-                                && onboard::spec(p.pid)
-                                    .is_some_and(|s| super::stored::supported(p, *s, assignment))
+                                && onboard::spec(p.pid).is_some_and(|s| {
+                                    super::stored::supported(p, *s, &b.id, assignment)
+                                })
                         }
                         ActionKind::Dpi
                         | ActionKind::DpiStage
@@ -307,6 +343,7 @@ impl Plan {
 type Focus = (
     crate::foreground::Target,
     std::sync::Weak<std::sync::atomic::AtomicBool>,
+    radio::InputSource,
 );
 /// Only these fixed labels may leave the editor in a copied support
 /// report. The error chain itself can contain macro and profile names.
@@ -343,23 +380,44 @@ pub struct Request {
     pub plan: Plan,
     pub focus: Option<Focus>,
 }
+
+impl Target {
+    // Synapse's mouse tasks (226/235, 7846) retain the ModeButtonkey
+    // fields byId + D1..D4 and also define RazerKey.HyperShiftButton
+    // (89). A live undo can replay that exact report on its own switch.
+    // These are not portable bindings or new choices in the editor.
+    pub(super) fn can_restore(self, raw: &[u8; 7]) -> bool {
+        if Binding::from_report(raw).is_some() {
+            return raw[0] != 22; // Perfect 180 uses its separate stored route.
+        }
+        matches!(
+            raw,
+            [12, 5, ..] | [12, 1, 0, 0, 0, 0, 0] | [17, 1, 89, 0, 0, 0, 0]
+        ) && onboard::spec(self.pid)
+            .is_some_and(|s| s.tx == MOUSE && s.protocol == "rz25" && s.feature("hyperShiftGroup"))
+            && PRODUCTS.get(&self.pid).is_some_and(|p| {
+                p.layout().buttons.iter().any(|b| {
+                    b.input == "DKM_HYPERSHIFT"
+                        && physical(p, &b.input, &b.view) == Some(self.id)
+                        && b.layer_editable(p, self.shift)
+                })
+            })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Change {
     target: Target,
     old: [u8; 7],
     new: [u8; 7],
     sibling: Option<[u8; 7]>,
-    original_macro: Option<[u8; 32]>,
+    original_macro: Option<crate::device::MacroStamp>,
 }
 impl Change {
-    fn original_macro(link: &mut Link, old: [u8; 7]) -> Result<Option<[u8; 32]>> {
-        if ActionKind::from_report(&old).is_some_and(ActionKind::is_macro) {
-            return Ok(Some(
-                link.macro_stamp(u16::from_be_bytes([old[2], old[3]]))
-                    .context(Step::Macro)?,
-            ));
-        }
-        Ok(None)
+    fn original_macro(link: &mut Link, old: [u8; 7]) -> Result<Option<crate::device::MacroStamp>> {
+        super::assigned_macro(&old)
+            .map(|id| link.macro_stamp(id).context(Step::Macro))
+            .transpose()
     }
     fn capture(link: &mut Link, target: Target, old: [u8; 7], new: [u8; 7]) -> Result<Self> {
         Ok(Self {
@@ -370,16 +428,17 @@ impl Change {
             original_macro: Self::original_macro(link, old)?,
         })
     }
-    fn check_original(&self, link: &mut Link) -> Result<()> {
-        if let Some(expected) = self.original_macro {
-            let id = u16::from_be_bytes([self.old[2], self.old[3]]);
-            ensure!(
-                link.macro_ids()?.contains(&id) && link.macro_stamp(id)? == expected,
-                "Original macro for button {} is missing or changed",
-                self.target.id
-            );
-        }
-        Ok(())
+    fn check_original(&self, link: &mut Link) -> Result<Option<onboard::ResolvedMacro>> {
+        let Some(stamp) = self.original_macro else {
+            return Ok(None);
+        };
+        let id = u16::from_be_bytes([self.old[2], self.old[3]]);
+        ensure!(
+            link.macro_ids()?.contains(&id) && link.matches_macro_stamp(id, stamp)?,
+            "Original macro for button {} is missing or changed",
+            self.target.id
+        );
+        Ok(Some(onboard::ResolvedMacro { id, stamp }))
     }
 }
 
@@ -393,6 +452,29 @@ pub struct Active {
     focus: Option<Focus>,
     changed: Vec<Change>,
 }
+// A manual selection with DPI only may not have read input mode.
+// Keep that route usable without treating an unknown mode as standalone.
+fn check_bank(
+    link: &mut Link,
+    slot: Option<u8>,
+    key: Option<&Slot>,
+    driver: Option<bool>,
+) -> Result<()> {
+    let current = if let Some(key) = key {
+        let (current, mode) = onboard::active_key(link, key.id).context(Step::Slot)?;
+        ensure!(current == *key, "The active profile was replaced");
+        mode
+    } else {
+        onboard::guard(link, slot).context(Step::Slot)?;
+        if driver.is_none() {
+            return Ok(());
+        }
+        onboard::driver_mode(link, MOUSE).context(Step::Mode)?
+    };
+    ensure!(driver.is_none_or(|d| d == current), "Device mode changed");
+    Ok(())
+}
+
 impl Active {
     fn overlay(
         mut link: Link,
@@ -430,7 +512,7 @@ impl Active {
     pub fn release_focus(mut self) -> Result<()> {
         let focus = self.focus.take();
         self.restore()?;
-        if let Some((_, lease)) = focus
+        if let Some((_, lease, _)) = focus
             && let Some(active) = lease.upgrade()
         {
             active.store(false, std::sync::atomic::Ordering::Release);
@@ -440,20 +522,16 @@ impl Active {
     pub fn current(&self) -> bool {
         self.focus
             .as_ref()
-            .is_none_or(|(target, lease)| lease.upgrade().is_some() && target.focused())
+            .is_none_or(|(target, lease, _)| lease.upgrade().is_some() && target.focused())
     }
     fn guard(&mut self) -> Result<()> {
         self.route.check(&self.link)?;
-        let driver = if let Some(key) = &self.key {
-            let (current, driver) =
-                onboard::active_key(&mut self.link, key.id).context(Step::Slot)?;
-            ensure!(current == *key, "The active profile was replaced");
-            driver
-        } else {
-            onboard::guard(&mut self.link, self.slot).context(Step::Slot)?;
-            onboard::driver_mode(&mut self.link, MOUSE).context(Step::Mode)?
-        };
-        ensure!(driver == self.driver, "Device mode changed");
+        check_bank(
+            &mut self.link,
+            self.slot,
+            self.key.as_ref(),
+            Some(self.driver),
+        )?;
         if let Some(count) = self.plate {
             ensure!(
                 crate::wheel::plate(&mut self.link).context(Step::Inventory)? == count,
@@ -464,16 +542,17 @@ impl Active {
     }
     fn undo(&mut self, change: &Change) -> Result<()> {
         self.guard()?;
+        let original = change.check_original(&mut self.link)?;
         let now = change.target.read_layers(&mut self.link)?;
         if key_action(now.action) == key_action(change.old) {
-            return change.check_original(&mut self.link);
+            return Ok(());
         }
         ensure!(
             key_action(now.action) == key_action(change.new) && now.other == change.sibling,
             "The assignment changed outside UnSynapsed"
         );
         let write = change.target.prepare(&mut self.link, now, change.old)?;
-        change.check_original(&mut self.link)?;
+        write.recheck_macros(&mut self.link, None, original)?;
         self.guard()?;
         write.send(&mut self.link).map(drop)
     }
@@ -501,6 +580,16 @@ impl Active {
         Ok(())
     }
     fn write(&mut self, keys: Vec<Key>, previous: &[Change]) -> Result<Vec<Change>> {
+        self.write_checked(keys, previous, None, None, || Ok(()))
+    }
+    fn write_checked(
+        &mut self,
+        keys: Vec<Key>,
+        previous: &[Change],
+        returning: Option<&[Change]>,
+        review: Option<&onboard::MacroPlan>,
+        approved: impl Fn() -> Result<()>,
+    ) -> Result<Vec<Change>> {
         self.guard()?;
         let ids = mouse_inventory(&mut self.link, MOUSE).context(Step::Inventory)?;
         let mut changes = vec![];
@@ -516,41 +605,29 @@ impl Active {
                 id: key.id,
                 shift: key.shift,
             };
-            let new = match &key.action {
-                Output::Encoded(bytes) => *bytes,
-                Output::Macro { binding, sequence } => {
-                    let id = if let Some(&id) = matched.get(&sequence.name) {
-                        id
-                    } else {
-                        let id = super::onboard(&mut self.link, sequence)
-                            .context(Step::Macro)?
-                            .context(Step::Macro)
-                            .with_context(|| format!(
-                                "“{}” needs an onboard copy. Save its button in Customize to review the upload.",
-                                sequence.name
-                            ))?;
-                        matched.insert(&sequence.name, id);
-                        id
-                    };
-                    Binding {
-                        value: id,
-                        ..binding.clone()
-                    }
-                    .encode()?
-                }
+            let (new, resolved) = key.report(&mut self.link, &mut matched, review)?;
+            let prior = previous.iter().find(|c| c.target == target);
+            let old = if prior.is_some() {
+                target.read(&mut self.link).context(Step::Layers)?
+            } else {
+                let Some(old) = target
+                    .unowned_change(&mut self.link, new)
+                    .context(Step::Layers)?
+                else {
+                    continue;
+                };
+                old
             };
-            let old = target.read(&mut self.link).context(Step::Layers)?;
-            let mut initial = previous
-                .iter()
-                .find(|c| c.target == target && key_action(c.new) == key_action(old))
+            let mut initial = prior
+                .filter(|c| key_action(c.new) == key_action(old))
                 .copied();
             if key_action(old) != key_action(new) {
-                if Binding::from_report(&old).is_none() || old[0] == 22 {
+                if !target.can_restore(&old) {
                     return Err(anyhow::anyhow!("Cannot safely restore {}", key.label))
                         .context(Step::Original);
                 }
                 let change = Change::capture(&mut self.link, target, old, new)?;
-                changes.push(change);
+                changes.push((change, resolved));
                 initial.get_or_insert(change);
             }
             if self.focus.is_none()
@@ -571,11 +648,34 @@ impl Active {
             }
             let now = target.read(&mut self.link).context(Step::Layers)?;
             if key_action(now) == key_action(prior.new) {
-                prior.check_original(&mut self.link)?;
-                changes.push(Change::capture(&mut self.link, target, now, prior.old)?);
+                let original = prior.check_original(&mut self.link)?;
+                let change = Change::capture(&mut self.link, target, now, prior.old)?;
+                changes.push((change, original));
             }
         }
-        for change in changes {
+        if let Some(expected) = returning {
+            // Compare the whole proposal before the first change. A user
+            // edit to even one mapped field invalidates this return.
+            ensure!(
+                changes.len() == expected.len()
+                    && changes.iter().all(|(next, _)| {
+                        expected.iter().any(|old| {
+                            old.target == next.target
+                                && key_action(old.old) == key_action(next.old)
+                                && key_action(old.new) == key_action(next.new)
+                                && old.original_macro == next.original_macro
+                        })
+                    }),
+                "The assignment changed outside UnSynapsed"
+            );
+        }
+        for (change, resolved) in changes {
+            // Both macro checks can take multiple pages. A button edit
+            // during either read must survive activation and rollback.
+            let original = change.check_original(&mut self.link)?;
+            if let Some(expected) = resolved {
+                expected.checked_id(&mut self.link).context(Step::Macro)?;
+            }
             let before = change
                 .target
                 .read_layers(&mut self.link)
@@ -587,14 +687,17 @@ impl Active {
                 .target
                 .prepare(&mut self.link, before, change.new)
                 .context(Step::Layers)?;
-            change.check_original(&mut self.link)?;
+            write
+                .recheck_macros(&mut self.link, original, resolved)
+                .context(Step::Macro)?;
             self.guard()?;
             if !self.current() {
                 break;
             }
-            // A failed preflight or a receiver refusal owns nothing. Keep
-            // the original on any attempted SET, even on a lost reply.
-            let sibling = write.sibling;
+            approved()?;
+            // A refusal or rejection owns nothing. Keep the original
+            // after an accepted SET or a potentially lost reply.
+            let sibling = write.before.other;
             let written = std::cell::Cell::new(false);
             let result = write.send_observed(&mut self.link, &written);
             if written.get() {
@@ -603,6 +706,7 @@ impl Active {
             result.context(Step::Write)?;
         }
         self.guard()?;
+        approved()?;
         Ok(owned)
     }
 }
@@ -612,13 +716,26 @@ impl Request {
         routes: &radio::Routes,
         profiles: &mut BTreeMap<u16, Applied>,
     ) -> Result<Option<Active>> {
-        let link = radio::controls(self.plan.pid, routes).context(Step::Open)?;
+        let link = match &self.focus {
+            Some((_, _, source)) => source.open(self.plan.pid, routes),
+            None => radio::controls(self.plan.pid, routes),
+        }
+        .context(Step::Open)?;
         self.apply_on(link, profiles)
     }
     pub(super) fn apply_on(
         self,
+        link: Link,
+        profiles: &mut BTreeMap<u16, Applied>,
+    ) -> Result<Option<Active>> {
+        self.apply_reviewed(link, profiles, None)
+    }
+
+    fn apply_reviewed(
+        self,
         mut link: Link,
         profiles: &mut BTreeMap<u16, Applied>,
+        review: Option<&onboard::MacroPlan>,
     ) -> Result<Option<Active>> {
         let Self { plan, focus } = self;
         let p = PRODUCTS.get(&link.pid).context("Unknown mouse")?;
@@ -636,7 +753,7 @@ impl Request {
                 "The active mouse profile changed"
             );
             let pid = plan.pid;
-            let state = Applied::select(link, slot, plan, profiles.get(&pid))?;
+            let state = Applied::select(link, slot, plan, profiles.get(&pid), review)?;
             profiles.insert(pid, state);
             return Ok(None);
         }

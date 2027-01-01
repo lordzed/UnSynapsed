@@ -19,8 +19,17 @@ pub mod wayland;
 /// Only an explicit review of an exact program and input plan grants playback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalKeys {
+    /// The profile editor's stable ID. Usually the model itself, except for
+    /// devices with both a dedicated and a separate catalog profile editor.
     pub model: u16,
     pub profile: String,
+}
+impl LocalKeys {
+    /// Check slot conflicts against the whole product, keeping profiles and
+    /// their approval tied to the exact editor above.
+    pub fn device_model(&self) -> u16 {
+        crate::catalog::Product::catalog_model(self.model).unwrap_or(self.model)
+    }
 }
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -39,6 +48,8 @@ pub struct Game {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<installed::PackageApp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<[u8; 32]>,
     pub removed: bool,
     pub devices: BTreeMap<u16, Slot>,
@@ -48,6 +59,10 @@ pub struct Game {
     pub direct_slots: BTreeSet<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<LocalKeys>,
+    /// Preserve the original first pick for existing desktop settings.
+    /// Extra keyboards and keypads share one exact-program review.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_keyboards: Vec<LocalKeys>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mouse: Option<LocalKeys>,
     pub scenes: BTreeMap<crate::studio::Output, String>,
@@ -59,6 +74,18 @@ pub struct Game {
     pub audio: crate::catalog::game_audio::Rules,
 }
 impl Game {
+    /// Do not write a local executable path into a macro. Resolve exactly
+    /// one approved program again when a shortcut is invoked.
+    pub fn shortcut_id(&self) -> Option<[u8; 32]> {
+        use ring::digest::{SHA256, digest};
+        let program = self.program.as_ref()?;
+        if self.removed || !program.is_absolute() {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&("local-switch-v1", program, &self.package)).ok()?;
+        digest(&SHA256, &bytes).as_ref().try_into().ok()
+    }
+
     /// Ordinary link edits cannot grant permission or revive a removed link.
     pub fn retain_approval(&mut self, previous: Option<&Self>) {
         self.local_approval = previous
@@ -66,7 +93,9 @@ impl Game {
                 !self.removed
                     && !old.removed
                     && self.program == old.program
+                    && self.package == old.package
                     && self.keyboard == old.keyboard
+                    && self.additional_keyboards == old.additional_keyboards
                     && self.mouse == old.mouse
                     && self.local_dpi == old.local_dpi
             })
@@ -126,8 +155,19 @@ impl Game {
             name.into()
         })
     }
+    pub fn keyboard_inputs(&self) -> impl Iterator<Item = &LocalKeys> {
+        self.keyboard.iter().chain(&self.additional_keyboards)
+    }
+    pub fn set_keyboards(&mut self, keys: impl IntoIterator<Item = LocalKeys>) {
+        let mut keys = keys.into_iter();
+        self.keyboard = keys.next();
+        self.additional_keyboards = keys.collect();
+    }
     pub fn local_inputs(&self) -> impl Iterator<Item = &LocalKeys> {
-        self.keyboard.iter().chain(&self.mouse)
+        self.keyboard_inputs().chain(&self.mouse)
+    }
+    pub fn uses_local_device(&self, model: u16) -> bool {
+        self.local_inputs().any(|k| k.device_model() == model)
     }
     fn has_outputs(&self) -> bool {
         !self.devices.is_empty()
@@ -149,6 +189,16 @@ impl Game {
         let path = Path::new(input);
         let resolved = if input.contains(['\\', '/']) {
             let file = crate::launcher::resolve(path)?;
+            #[cfg(target_os = "macos")]
+            let file = if file
+                .extension()
+                .is_some_and(|v| v.eq_ignore_ascii_case("app"))
+            {
+                installed::bundle::binary(&file)
+                    .context("Choose the main executable in Contents/MacOS")?
+            } else {
+                file
+            };
             #[cfg(target_os = "linux")]
             let file = linux::application(&file)?;
             #[cfg(not(target_os = "linux"))]
@@ -165,10 +215,15 @@ impl Game {
                 .context("Choose an application with a readable file name.")?,
         )
         .context("Enter an executable name.")?;
+        if self.program != resolved || self.package.is_some() {
+            self.local_approval = None;
+        }
         self.program = resolved;
+        self.package = None;
         Ok(name)
     }
     pub fn valid(&self, name: &str) -> bool {
+        let mut models = BTreeSet::new();
         let valid_profile =
             |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
         self.title.len() <= 256
@@ -179,14 +234,22 @@ impl Game {
                 self.devices
                     .get(model)
                     .is_some_and(|s| valid_profile(&s.label))
-                    && !self.local_inputs().any(|k| k.model == *model)
+                    && !self.uses_local_device(*model)
             })
             && (!self.local_dpi || self.mouse.is_some())
-            && self
-                .local_inputs()
-                .all(|k| self.program.is_some() && valid_profile(&k.profile))
+            && (self.keyboard.is_some() || self.additional_keyboards.is_empty())
+            && self.local_inputs().all(|k| {
+                self.program.is_some()
+                    && valid_profile(&k.profile)
+                    && models.insert(k.device_model())
+            })
             && self.profile_lighting.iter().all(|(target, profile)| {
                 !self.scenes.contains_key(target) && valid_profile(profile)
+            })
+            && self.package.as_ref().is_none_or(|app| {
+                self.program
+                    .as_deref()
+                    .is_some_and(|file| app.identifies(file))
             })
             && match &self.program {
                 Some(p) => {
@@ -312,6 +375,12 @@ pub struct Monitor {
     pub running: Vec<String>,
 }
 
+// Match the name-only rules in Game::matches_focus and Game::unique_key.
+// Unicode folding would merge distinct links such as Ärena and ärena.
+fn process_key(filename: &str) -> String {
+    filename.to_ascii_lowercase()
+}
+
 impl Monitor {
     fn observe(&mut self, found: BTreeSet<String>) {
         self.running
@@ -373,7 +442,7 @@ impl Monitor {
         let mut watch: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for key in &self.watch {
             watch
-                .entry(games[key].filename(key).to_lowercase())
+                .entry(process_key(games[key].filename(key)))
                 .or_default()
                 .push(key.clone());
         }
@@ -384,7 +453,7 @@ impl Monitor {
         std::thread::spawn(move || {
             let mut found = BTreeSet::new();
             let ok = list(|name, _pid, path| {
-                let Some(keys) = watch.get(&name.to_lowercase()) else {
+                let Some(keys) = watch.get(&process_key(name)) else {
                     return;
                 };
                 #[cfg(windows)]
@@ -455,6 +524,18 @@ mod tests {
     }
 
     #[test]
+    fn background_names_match_foreground_and_link_collision_rules() {
+        let game = Game::default();
+        let name = "Ärena.exe";
+        let games = Games::from([(name.into(), game.clone())]);
+        for (running, matches) in [("ÄRENA.EXE", true), ("ärena.exe", false)] {
+            assert_eq!(game.unique_key(running, &games).is_err(), matches);
+            assert_eq!(game.matches_focus(name, Path::new(running)), matches);
+            assert_eq!(process_key(name) == process_key(running), matches);
+        }
+    }
+
+    #[test]
     fn exact_files_with_the_same_name_do_not_overlap() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let base = dir.path();
@@ -485,6 +566,44 @@ mod tests {
         let file = temp.path().join("demo.exe");
         std::fs::write(&file, "A document")?;
         assert!(Game::default().target(file.to_str().unwrap()).is_err());
+        Ok(())
+    }
+    #[test]
+    fn linked_input_roster_is_unique_and_requires_one_review() -> Result<()> {
+        let key = |model| LocalKeys {
+            model,
+            profile: "Arena".into(),
+        };
+        let legacy: Game = serde_json::from_str(r#"{"keyboard":{"model":515,"profile":"Arena"}}"#)?;
+        assert_eq!(legacy.keyboard, Some(key(0x203)));
+        assert!(!serde_json::to_string(&legacy)?.contains("additional_keyboards"));
+        let mut game = Game {
+            program: Some(std::env::temp_dir().join("app.exe")),
+            mouse: Some(key(0x53)),
+            local_approval: Some([9; 32]),
+            ..legacy
+        };
+        let earlier = game.clone();
+        game.set_keyboards([key(0x203), key(0x22b)]);
+        game.retain_approval(Some(&earlier));
+        assert_eq!(game.local_approval, None);
+        assert_eq!(
+            game.local_inputs().map(|k| k.model).collect::<Vec<_>>(),
+            [0x203, 0x22b, 0x53]
+        );
+        assert!(game.valid("app.exe"));
+        assert_eq!(
+            serde_json::from_str::<Game>(&serde_json::to_string(&game)?)?,
+            game
+        );
+        for model in [0x203, 0x53] {
+            game.additional_keyboards[0] = key(model);
+            assert!(!game.valid("app.exe"));
+        }
+        game.keyboard = None;
+        assert!(!game.valid("app.exe"));
+        game.set_keyboards([key(0x22b)]);
+        assert!(game.valid("app.exe"));
         Ok(())
     }
     #[test]

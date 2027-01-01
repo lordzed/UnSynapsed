@@ -1,4 +1,7 @@
 use super::*;
+
+mod speaker_recall;
+
 const HAPTIC: Control = Control::Sound(sound::Setting::Haptic);
 fn nari() -> Unit {
     Unit::new(0x51a, b"headset", 1)
@@ -130,7 +133,10 @@ fn profile_activation_requires_matching_approved_profile_and_slot() {
     use crate::product::{Preference, Profiles};
     let pid = 0x2b4;
     let unit = Unit::new(pid, b"keyboard", 1);
-    let slot = Slot::named(2, "Default");
+    let slot = Slot {
+        identity: Some([7; 16]),
+        ..Slot::named(2, "Default")
+    };
     let mut profiles = Profiles::default();
     let control = PRODUCTS[&pid]
         .controls
@@ -165,6 +171,15 @@ fn profile_activation_requires_matching_approved_profile_and_slot() {
     let make = |saved: Option<&Saved>, set: &Profiles, slot: Slot| {
         Request::polling_activation(unit, Some(slot), saved, Some(set)).unwrap()
     };
+    // Identical labels and two erased headers are not a match, even for
+    // approvals made by versions that stored the raw identity.
+    for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+        let mut old = saved.clone();
+        old.slot.as_mut().unwrap().identity = identity;
+        let request =
+            Request::polling_activation(unit, old.slot.clone(), Some(&old), Some(&profiles));
+        assert!(request.is_none());
+    }
     let request = make(Some(&saved), &profiles, slot.clone());
     assert!(request.rules.activate_polling);
     assert_eq!(request.rules.polling, Some(rule));
@@ -177,7 +192,14 @@ fn profile_activation_requires_matching_approved_profile_and_slot() {
     assert!(draft.rules.polling.is_none());
     assert!(draft.rules.desktop_polling.is_none());
     profiles.selected = "Default".into();
-    let other = make(Some(&saved), &profiles, Slot::named(3, "Other"));
+    let other = make(
+        Some(&saved),
+        &profiles,
+        Slot {
+            identity: Some([3; 16]),
+            ..Slot::named(3, "Other")
+        },
+    );
     assert!(other.rules.polling.is_none());
     assert!(other.rules.desktop_polling.is_none());
     saved.paused = true;
@@ -431,7 +453,7 @@ fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
         let saved = &book[&unit.folder()].profiles["Gaming"];
         Request::new(unit, saved, None).unwrap().fields[0]
             .1
-            .resolve(control, live)
+            .resolve(unit.pid, control, live)
     };
     confirm(&mut book, bank(7, 1, true), bank(7, 1, false));
     assert_eq!(resolve(&book, bank(8, 2, true))?, bank(8, 2, false));
@@ -466,7 +488,7 @@ fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
         enabled: Some(false),
         preset: None,
     };
-    assert_eq!(obsolete.resolve(control, current)?, current);
+    assert_eq!(obsolete.resolve(unit.pid, control, current)?, current);
     Ok(())
 }
 #[test]
@@ -493,6 +515,70 @@ fn headset_restore_scope_excludes_mixer_privacy_and_source_controls() {
     haptic.sort_unstable();
     assert_eq!(haptic, [0x51a, 0x52c, 0x52d, 0x533, 0x567, 0x568, 0x59f]);
 }
+#[test]
+fn bluetooth_profile_edits_require_the_reviewed_slot_and_confirmed_setting() -> Result<()> {
+    for (pid, id, control, previous, next) in [
+        (
+            0xe9,
+            2,
+            Control::BluetoothThreshold,
+            Value::Threshold(13),
+            Value::Threshold(26),
+        ),
+        (
+            0x2f6,
+            6,
+            Control::BluetoothEffect { zone: 0, mask: 6 },
+            Value::Effect(1, [255; 3]),
+            Value::Effect(2, [255; 3]),
+        ),
+    ] {
+        let unit = Unit::paired(pid, b"profile approval");
+        let slot = Slot::named(id, &format!("Profile {id}"));
+        let change = Change {
+            pid,
+            control,
+            previous,
+            next,
+        };
+        let review = || Edit::new(unit, "Home".into(), change).unwrap();
+        assert!(review().pin(None).is_none());
+        let mut book = Book::new();
+        let confirm = |book: &mut Book, value| {
+            review()
+                .pin(Some(slot.clone()))
+                .unwrap()
+                .confirm(&vec![(control, Ok(value))], book);
+        };
+        confirm(&mut book, previous);
+        assert!(book.is_empty());
+        confirm(&mut book, next);
+        let saved = &book[&unit.folder()].profiles["Home"];
+        let key = setting_key(control);
+        assert!(Request::new(unit, saved, Some(&[(key.clone(), previous)].into())).is_none());
+        let request = Request::new(unit, saved, Some(&[(key, next)].into())).unwrap();
+        assert_eq!(request.slot.as_ref(), Some(&slot));
+        assert_eq!(
+            request.run(
+                |_| false,
+                |edit| {
+                    if let Some(actual) = edit {
+                        assert_eq!(
+                            (actual.pid, actual.control, actual.next),
+                            (pid, control, next)
+                        );
+                        Ok(vec![(control, Ok(next))])
+                    } else {
+                        Ok(vec![(control, Ok(previous))])
+                    }
+                }
+            )?,
+            1
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn bluetooth_brightness_follows_the_profile_after_a_scan_and_requires_the_same_scale() -> Result<()>
 {
@@ -569,6 +655,38 @@ fn bluetooth_brightness_follows_the_profile_after_a_scan_and_requires_the_same_s
 }
 
 #[test]
+fn reconnect_preserves_sleep_timers_the_editor_cannot_restore() -> Result<()> {
+    let control = Control::Sleep(crate::model::BASE);
+    let target = Value::Sleep(300);
+    let saved = Saved {
+        values: BTreeMap::from([(setting_key(control), Target::Setting(target))]),
+        ..Default::default()
+    };
+    for pid in [0x003e, 0x003f] {
+        let unit = Unit::new(pid, b"mouse", 1);
+        for (seconds, expected) in [(10_800, 0), (125, 0), (300, 0), (120, 1)] {
+            let request = Request::from_device(unit, &saved).unwrap();
+            let mut timer = Value::Sleep(seconds);
+            let count = request.run(
+                |_| false,
+                |change| {
+                    if let Some(change) = change {
+                        assert_eq!(
+                            (change.control, change.previous, change.next),
+                            (control, timer, target)
+                        );
+                        timer = change.next;
+                    }
+                    Ok(vec![(control, Ok(timer))])
+                },
+            )?;
+            assert_eq!(count, expected, "{pid:04X}, {seconds} seconds");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn power_calibration_and_audio_follow_their_model_scope() {
     let sleep = |pid| {
         PRODUCTS[&pid]
@@ -599,6 +717,7 @@ fn power_calibration_and_audio_follow_their_model_scope() {
         Property::View,
         Property::Isp(Feature::ViewAngle),
         Property::Isp(Feature::Tracking),
+        Property::Isp(Feature::ExposureLimit),
     ] {
         assert!(!eligible(0xe0a, Control::Camera(property)));
     }
@@ -1109,6 +1228,42 @@ fn a_live_zone_receipt_cannot_authorize_keyboard_profile_brightness() -> Result<
 }
 
 #[test]
+fn an_erased_named_bank_cannot_replace_a_verified_receipt() {
+    let pid = 0xa7;
+    let unit = Unit::new(pid, b"mouse", 4);
+    let control = Control::Zone { tx: 31, zone: 4 };
+    let verified = Slot {
+        identity: Some([5; 16]),
+        ..Slot::named(2, "Work")
+    };
+    let mut book = Book::default();
+    entry(&mut book, unit, "Work".into(), Some(verified.clone())).unwrap();
+    for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+        let key = Some(Slot {
+            identity,
+            ..verified.clone()
+        });
+        let change = Change {
+            pid,
+            control,
+            previous: Value::Brightness(42),
+            next: Value::Brightness(22),
+        };
+        assert!(
+            Edit::new(unit, "Work".into(), change)
+                .unwrap()
+                .pin(key.clone())
+                .is_none()
+        );
+        assert!(entry(&mut book, unit, "Work".into(), key).is_none());
+        assert_eq!(
+            book[&unit.folder()].profiles["Work"].slot.as_ref(),
+            Some(&verified)
+        );
+    }
+}
+
+#[test]
 fn quick_effect_and_level_resume_only_verified_zones_on_the_same_profile() -> Result<()> {
     use crate::product::{Preference, Profiles, preference_key};
     let pid = 0xa7;
@@ -1167,13 +1322,21 @@ fn quick_effect_and_level_resume_only_verified_zones_on_the_same_profile() -> Re
         );
         Edit::new(unit, name.clone(), c)
             .unwrap()
-            .pin(Some(Slot::named(2, &name)))
+            .pin(Some(Slot {
+                identity: Some([2; 16]),
+                ..Slot::named(2, &name)
+            }))
             .unwrap()
             .confirm(&rows(26, new), &mut book);
     }
     let book: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
     let profiles: Profiles = serde_json::from_slice(&serde_json::to_vec(&profiles)?)?;
     let saved = &book[&unit.folder()].profiles[&name];
+    for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+        let mut old = saved.clone();
+        old.slot.as_mut().unwrap().identity = identity;
+        assert!(Request::from_profile(unit, &old, Some(&profiles), &[], None).is_none());
+    }
     let request = |p: &Profiles| Request::from_profile(unit, saved, Some(p), &[], None);
     let mut disabled = request(&profiles).unwrap();
     disabled.skip_lighting();

@@ -8,8 +8,8 @@ use serde::{
 };
 use std::{collections::HashSet, sync::LazyLock};
 
-pub const TAG: &str = "v0.7.0";
-const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/v0.7.0.json");
+pub const TAG: &str = "v0.9.0";
+const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/v0.9.0.json");
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_PREVIEW: usize = 32 * 1024;
 
@@ -426,6 +426,18 @@ mod tests {
             (
                 "v0.6.0",
                 include_bytes!("../../assets/changelog/v0.6.0.json").as_slice(),
+            ),
+            (
+                "v0.7.0",
+                include_bytes!("../../assets/changelog/v0.7.0.json").as_slice(),
+            ),
+            (
+                "v0.7.1",
+                include_bytes!("../../assets/changelog/v0.7.1.json").as_slice(),
+            ),
+            (
+                "v0.8.0",
+                include_bytes!("../../assets/changelog/v0.8.0.json").as_slice(),
             ),
         ] {
             let doc = Document::parse(previous, tag).unwrap();

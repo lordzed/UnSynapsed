@@ -6,11 +6,81 @@ use crate::simulation::PollingProfiles;
 mod catalog_refresh;
 mod dedicated;
 mod lighting_reconnect;
+mod local_overlay;
 mod polling_owner;
 mod profile_timeout;
 use std::{cell::RefCell, rc::Rc};
 
 type Writes = Rc<RefCell<Vec<[u8; 2]>>>;
+
+#[test]
+fn seat_previews_audio_and_impact_approvals_require_the_reviewed_usb_arrival() {
+    use crate::catalog::{
+        freyja::{self, ImpactTarget, PID, Zone},
+        units::Unit,
+    };
+    use crate::meter::{Energy, Signal, Status};
+    let unit = Unit::new(PID, b"seat", 1);
+    let replacement = Unit::new(PID, b"seat", 2);
+    for kind in 0..3 {
+        let mut state = Session {
+            usb: vec![PID],
+            arrivals: [(PID, unit)].into(),
+            ..Default::default()
+        };
+        let mut ui = freyja::Playback::default();
+        let meter = crate::meter::Session::simulated(Status::Live {
+            signal: Signal::analyzed(Energy::simulated(100, 50, false, None)),
+            sounding: true,
+        });
+        let job = Job::Freyja(
+            match kind {
+                0 => ui.request(PID, Some(Zone::UpperBack)),
+                1 => ui.request(PID, None),
+                _ => ui.impact_request(
+                    &meter,
+                    ImpactTarget {
+                        unit,
+                        zone: Zone::UpperBack,
+                        level: 1,
+                        region: 32,
+                    },
+                ),
+            }
+            .unwrap(),
+        );
+        let mut request = Request {
+            id: RequestId(1),
+            arrival: job.arrival_pid().and_then(|p| state.arrival(p)),
+            job,
+        };
+        assert_eq!(request.arrival, Some(unit));
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        request.arrival = Some(unit);
+        state.usb.push(PID);
+        assert!(!state.current_request(&request));
+        state.usb.pop();
+        state.arrivals.insert(PID, replacement);
+        assert!(!state.current_request(&request));
+        if kind == 2 {
+            request.arrival = Some(replacement);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(unit);
+        }
+        let rejected = std::cell::Cell::new(false);
+        crate::simulation::with_control_links(vec![], || {
+            let accepted = state.preflight(request, (false, 0), &|_, reply| {
+                assert!(matches!(reply, Reply::Freyja(Err(_))));
+                rejected.set(true);
+            });
+            assert!(accepted.is_none());
+        });
+        assert!(rejected.get());
+        assert!(!ui.active());
+    }
+}
 
 #[test]
 fn hyperboost_confirmation_pins_the_reviewed_blade_and_pad_through_dispatch() {
@@ -53,6 +123,15 @@ fn hyperboost_confirmation_pins_the_reviewed_blade_and_pad_through_dispatch() {
         .preflight(reviewed(&state), (false, 0), &|_, _| unreachable!())
         .unwrap();
     on_unit(ok.arrival, || assert_eq!(selected(), Some(blade)));
+    // Both units are current, but no performance read has been reviewed.
+    // Failure at this point is positive evidence that nothing was sent.
+    let (result, _, write) = on_unit(ok.arrival, || {
+        state.dispatch_editor(ok.job, &|_| unreachable!())
+    });
+    assert!(
+        matches!(result, Ok(Reply::Controls(PID, Err(e))) if e.contains("Read performance controls first"))
+    );
+    assert!(matches!(write, Some(WriteEvidence::NotSent)));
     for (original, replacement) in [
         (blade, Unit::new(PID, b"laptop", 3)),
         (pad, Unit::new(PAD, b"pad", 4)),
@@ -410,7 +489,7 @@ fn chroma_ignores_unlit_zones_and_rejected_edits_leave_the_game_running() -> Res
     };
     let stale = Job::Edit(
         DOCK,
-        EditTarget::Live(2),
+        EditTarget::Dock(2),
         Area::Lights,
         Box::new(profile.clone()),
         Fields::default(),
@@ -419,7 +498,7 @@ fn chroma_ignores_unlit_zones_and_rejected_edits_leave_the_game_running() -> Res
     assert!(s.dispatch(stale).is_err());
     let mut invalid = profile.clone();
     invalid.lights.get_mut(&DOCK_ZONE).unwrap().level = 101;
-    let invalid = Job::Apply(Area::Lights, Box::new(invalid), vec![]);
+    let invalid = Job::Apply(Area::Lights, Box::new(invalid), Default::default());
     s.before_lighting_change(&invalid)?;
     assert!(s.dispatch(invalid).is_err());
     assert!(writes.borrow().is_empty());
@@ -427,7 +506,7 @@ fn chroma_ignores_unlit_zones_and_rejected_edits_leave_the_game_running() -> Res
     for id in [zone, DOCK_ZONE] {
         assert_eq!(s.link.as_mut().unwrap().read_light_raw(id, 0)?.0.rgb, color);
     }
-    let accepted = Job::Apply(Area::Lights, Box::new(profile), vec![]);
+    let accepted = Job::Apply(Area::Lights, Box::new(profile), Default::default());
     s.before_lighting_change(&accepted)?;
     s.dispatch(accepted)?;
     assert!(!writes.borrow().is_empty());
@@ -621,7 +700,7 @@ fn automatic_edits_write_only_the_requested_fields() {
         let result = session
             .dispatch(Job::Edit(
                 DOCK,
-                EditTarget::Live(1),
+                EditTarget::Live(Slot::named(1, "Default")),
                 area,
                 p.clone(),
                 fields,
@@ -656,7 +735,7 @@ fn editing_polling_rules_preserves_the_active_override_until_the_last_rule_is_of
         let result = session
             .dispatch(Job::Edit(
                 DOCK,
-                EditTarget::Live(1),
+                EditTarget::Live(Slot::named(1, "Default")),
                 Area::Sensor,
                 Box::new(profile.clone()),
                 fields,
@@ -699,7 +778,7 @@ fn lighting_opt_out_leaves_the_last_frame_untouched_even_on_exit() -> Result<()>
         .tick(session.link.as_mut().unwrap(), Some(95), &session.lighting)?;
     session.restore()?;
     assert!(writes.borrow().is_empty());
-    let apply = |area| Job::Apply(area, Box::default(), vec![]);
+    let apply = |area| Job::Apply(area, Box::default(), Default::default());
     for area in [Area::All, Area::Lights] {
         assert!(session.before_lighting_change(&apply(area)).is_err());
     }
@@ -736,7 +815,7 @@ fn automatic_lighting_checks_stored_state_and_never_writes_unselected_zones_or_d
     let edit = |p: &Profile, fields| {
         Job::Edit(
             DOCK,
-            EditTarget::Live(1),
+            EditTarget::Live(Slot::named(1, "Default")),
             Area::Lights,
             Box::new(p.clone()),
             fields,
@@ -794,7 +873,7 @@ fn automatic_edits_reject_changed_targets_and_bulk_writes() {
             session
                 .dispatch(Job::Edit(
                     pid,
-                    EditTarget::Live(slot),
+                    EditTarget::Live(Slot::named(slot, "Default")),
                     area,
                     Box::default(),
                     sleep
@@ -808,7 +887,7 @@ fn automatic_edits_reject_changed_targets_and_bulk_writes() {
         session
             .dispatch(Job::Edit(
                 DOCK,
-                EditTarget::Live(1),
+                EditTarget::Live(Slot::named(1, "Default")),
                 Area::Lights,
                 Box::new(mouse),
                 Fields::default()
@@ -824,7 +903,7 @@ fn local_assignment(key: u16) -> Box<Assignment> {
         steps: vec![Step::Down(4), Step::Up(4)],
     };
     Box::new(Assignment {
-        target: EditTarget::Live(1),
+        target: EditTarget::Live(Slot::named(1, "Default")),
         pid: DOCK,
         key,
         binding: Binding {
@@ -990,6 +1069,38 @@ fn local_lighting_uses_only_the_live_bank_and_releases_it_on_switch() -> Result<
 }
 
 #[test]
+fn an_unrelated_keyboard_slot_does_not_end_the_focused_mouse_dpi() {
+    let switch = |pid| {
+        Job::Switch(profiles::Switch {
+            pid,
+            target: Slot::named(2, "Game"),
+            from: Some(Slot::named(1, "Desktop")),
+            mouse: ROUTES.iter().any(|route| route.id == pid),
+            temporary: false,
+            resume_only: false,
+            rule: None,
+            overlay: None,
+        })
+    };
+
+    for pid in [NAGA_V2, 0x00a8, WIRED, DONGLE, DOCK] {
+        let model = sensitivity::Sensor::new(pid).unwrap().model;
+        // A keyboard can share a receiver with the focused mouse.
+        assert!(!switch(0x0290).ends_clutch(model));
+        // Switching this mouse must end the override on every route.
+        assert!(switch(pid).ends_clutch(model));
+        for other in [NAGA_V2, 0x00a8] {
+            assert_eq!(switch(other).ends_clutch(model), model == NAGA_V2);
+        }
+        for other in [WIRED, DONGLE, DOCK, 0x00e9] {
+            assert_eq!(switch(other).ends_clutch(model), model == WIRED);
+        }
+        assert!(Job::Quit.ends_clutch(model));
+        assert!(Job::Unpair(DOCK, 0x0290).ends_clutch(model));
+    }
+}
+
+#[test]
 fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
     let assignment = local_assignment(65);
@@ -1011,7 +1122,8 @@ fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result
     };
     let activate = Job::Activate(Box::new(request()?), false);
     // A later clutch release must not put the old DPI over a new profile.
-    assert!(activate.ends_clutch());
+    assert!(activate.ends_clutch(WIRED));
+    assert!(!activate.ends_clutch(NAGA_V2));
     let Reply::ActivationUpload(ticket) = session.dispatch(activate)? else {
         panic!("Missing macro did not ask for approval");
     };
@@ -1252,7 +1364,7 @@ fn assignment_confirmation_rechecks_route_slot_and_macro_inventory() {
     else {
         panic!("Expected a missing macro")
     };
-    request.target = EditTarget::Live(2);
+    request.target = EditTarget::Live(Slot::named(2, "Second"));
     assert!(session.dispatch(Job::Assign(request, true)).is_err());
     let mut wrong_device = local_assignment(64);
     wrong_device.pid = WIRED;
@@ -1321,7 +1433,7 @@ fn low_battery_session(device: &PollingProfiles) -> Session {
         link: Some(l),
         rate: Some(rate),
         last_power: Some(Instant::now()),
-        power: (Some(10), false),
+        power: (Some(10), crate::catalog::Charge::Known(false)),
         policy: Some(RatePolicy::default_bank(Profile {
             hz: rate.hz,
             low: 25,
@@ -1357,7 +1469,7 @@ fn physical_switch_refreshes_keys_once_and_stops_policy_even_at_the_same_rate() 
     let device = PollingProfiles::new([500, 125]);
     let mut s = low_battery_session(&device);
     device.slot.set(2);
-    s.power = (Some(80), false);
+    s.power = (Some(80), crate::catalog::Charge::Known(false));
     let Some(Reply::SlotChanged(snap)) = s.tick() else {
         panic!("Expected a full refresh after the slot changed");
     };
@@ -1384,8 +1496,12 @@ fn dock_profile_switch_blocks_old_rate_on_both_tick_and_shutdown() {
         device.slot.set(2);
         let mut draft = Profile::default();
         draft.maps.insert(64, Binding::new(ActionKind::DoubleClick));
+        let inputs = ApplyInputs {
+            bank: Some((DOCK, Slot::named(1, "Default"))),
+            ..Default::default()
+        };
         assert!(
-            s.dispatch(Job::Apply(Area::Keys, Box::new(draft), vec![]))
+            s.dispatch(Job::Apply(Area::Keys, Box::new(draft), inputs))
                 .is_err()
         );
         if shutdown {
@@ -1499,11 +1615,16 @@ fn manual_rate_change_rechecks_original_profile_before_and_after_preflight() {
     let mut s = Session {
         link: Some(l),
         observed_slot: Some(1),
+        observed_key: Some(Slot::named(1, "Default")),
         rate: Some(rate),
         ..Default::default()
     };
+    let inputs = ApplyInputs {
+        bank: Some((WIRED, Slot::named(1, "Default"))),
+        ..Default::default()
+    };
     assert!(matches!(
-        s.dispatch(Job::Apply(Area::Sensor, Box::new(p), vec![])),
+        s.dispatch(Job::Apply(Area::Sensor, Box::new(p), inputs)),
         Ok(Reply::RateStopped(_))
     ));
     assert_eq!(device.rates.get(), [500, 500]);
@@ -1562,6 +1683,7 @@ fn entire_profile_is_checked_before_allocating_a_local_macro() {
         let mut session = Session {
             rate: Some(rate),
             observed_slot: Some(1),
+            observed_key: Some(Slot::named(1, "Default")),
             link: Some(l),
             ..Default::default()
         };
@@ -1569,7 +1691,10 @@ fn entire_profile_is_checked_before_allocating_a_local_macro() {
             .dispatch(Job::Apply(
                 Area::All,
                 Box::new(p.clone()),
-                vec![local.clone()],
+                ApplyInputs {
+                    bank: Some((DOCK, Slot::named(1, "Default"))),
+                    local: vec![local.clone()],
+                },
             ))
             .err()
             .expect("apply should fail");
@@ -1619,10 +1744,18 @@ fn two_slot_mouse_with_identity(
     lose_ack: bool,
     identity: Rc<std::cell::Cell<u8>>,
 ) -> Link {
+    two_slot_mouse_with_headers(slot, lose_ack, move || identity.get())
+}
+
+fn two_slot_mouse_with_headers(
+    slot: Rc<std::cell::Cell<u8>>,
+    lose_ack: bool,
+    identity: impl FnMut() -> u8 + 'static,
+) -> Link {
     struct Endpoint {
         original: Box<dyn Transport>,
         active: Rc<std::cell::Cell<u8>>,
-        identity: Rc<std::cell::Cell<u8>>,
+        identity: Box<dyn FnMut() -> u8>,
         response: [u8; 90],
         lose_ack: bool,
     }
@@ -1644,7 +1777,7 @@ fn two_slot_mouse_with_identity(
             self.response = self.original.recv()?;
             let r = &mut self.response;
             match (data[6], data[7]) {
-                (2, 0x8c) | (0, 0x8e) | (21, 0x8b) => r[8] = data[8],
+                (2, 0x8c) | (0, 0x8e) | (21, 0x8b) | (4, 0x86) => r[8] = data[8],
                 (2, 0xb0) => {
                     let selected = if data[8] == 0 {
                         self.active.get()
@@ -1672,7 +1805,7 @@ fn two_slot_mouse_with_identity(
                     r[5] = data[5];
                     r[8..11].copy_from_slice(&data[8..11]);
                     if data[10] == 0 {
-                        r[13] = self.identity.get();
+                        r[13] = (self.identity)();
                         r[29..35].copy_from_slice(b"Second");
                     }
                 }
@@ -1689,11 +1822,171 @@ fn two_slot_mouse_with_identity(
     l.io = Box::new(Endpoint {
         original: l.io,
         active: slot,
-        identity,
+        identity: Box::new(identity),
         response: [0; 90],
         lose_ack,
     });
     l
+}
+
+#[test]
+fn replacing_an_inactive_slot_after_review_stops_the_entire_transfer() -> Result<()> {
+    let identity = Rc::new(std::cell::Cell::new(47));
+    let (mut s, writes) = recording_session(two_slot_mouse_with_identity(
+        Rc::new(std::cell::Cell::new(1)),
+        false,
+        identity.clone(),
+    ));
+    let l = s.link.as_mut().unwrap();
+    let review = l.review_onboard(OnboardRequest {
+        slot: 2,
+        profile: Profile {
+            name: "Second".into(),
+            ..Default::default()
+        },
+        macros: vec![],
+        cycle: false,
+        expected: None,
+    })?;
+    let error = l
+        .store_onboard(&review, |_| {
+            identity.set(48);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("replaced"), "{error:#}");
+    assert!(writes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_full_mouse_apply_keeps_saved_dpi_separate_from_live_keys() -> Result<()> {
+    let mut link = crate::simulation::mock_with_inventory();
+    let original = link.key(1, 64)?;
+    let (mut s, writes) = recording_session(link);
+    let unit = crate::catalog::units::Unit::new(DOCK, b"receiver", 1);
+    let p = Profile {
+        stages: vec![[1600, 1600]],
+        active: 0,
+        maps: [(64, Binding::new(ActionKind::DoubleClick))].into(),
+        ..Default::default()
+    };
+    let inputs = ApplyInputs {
+        bank: Some((DOCK, Slot::named(1, "Default"))),
+        ..Default::default()
+    };
+    let mut request = Request {
+        id: RequestId(1),
+        arrival: None,
+        job: Job::Apply(Area::All, Box::new(p), inputs),
+    };
+    s.arrivals.insert(DOCK, unit);
+    assert!(!s.current_request(&request));
+    request.arrival = Some(crate::catalog::units::Unit::new(DOCK, b"receiver", 2));
+    assert!(!s.current_request(&request));
+    request.arrival = Some(unit);
+    assert!(s.current_request(&request));
+    assert!(matches!(s.dispatch(request.job)?, Reply::Updated(..)));
+    let l = s.link.as_mut().unwrap();
+    assert_eq!(l.key(1, 64)?, original);
+    assert_ne!(l.key(0, 64)?, original);
+    assert!(writes.borrow().contains(&[4, 5]));
+    Ok(())
+}
+
+#[test]
+fn mouse_applies_keep_the_original_bank_even_if_the_worker_already_saw_its_replacement()
+-> Result<()> {
+    for area in [Area::All, Area::Lights, Area::Keys] {
+        for refreshed in [false, true] {
+            let identity = Rc::new(std::cell::Cell::new(47));
+            let (mut s, writes) = recording_session(two_slot_mouse_with_identity(
+                Rc::new(std::cell::Cell::new(2)),
+                false,
+                identity.clone(),
+            ));
+            let inputs = ApplyInputs {
+                bank: Some((DOCK, s.observed_key.clone().unwrap())),
+                ..Default::default()
+            };
+            let p = Profile {
+                lights: [(4, Light::default())].into(),
+                ..Default::default()
+            };
+            let job = Job::Apply(area, Box::new(p), inputs);
+            assert_eq!(job.arrival_pid(), Some(DOCK));
+            identity.set(48);
+            if refreshed {
+                s.observed_key = Some(s.link.as_mut().unwrap().mouse_key(2)?);
+            }
+            let error = s.dispatch(job).err().expect("stale bank");
+            assert!(
+                format!("{error:#}").contains(if refreshed {
+                    "profile changed"
+                } else {
+                    "profile was replaced"
+                }),
+                "{error:#}"
+            );
+            assert!(writes.borrow().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_sensor_edits_require_the_original_bank_before_writing_stages() -> Result<()> {
+    for restoring in [false, true] {
+        for (guid, refreshed) in [(47, false), (48, false), (48, true)] {
+            let identity = Rc::new(std::cell::Cell::new(47));
+            let (mut s, writes) = recording_session(two_slot_mouse_with_identity(
+                Rc::new(std::cell::Cell::new(2)),
+                false,
+                identity.clone(),
+            ));
+            let target = EditTarget::Live(s.observed_key.clone().unwrap());
+            let job = Job::Edit(
+                DOCK,
+                target.clone(),
+                Area::Sensor,
+                Box::new(Profile {
+                    stages: vec![[1600; 2]],
+                    active: 0,
+                    ..Default::default()
+                }),
+                Fields {
+                    dpi: true,
+                    restoring,
+                    ..Default::default()
+                },
+            );
+            identity.set(guid);
+            if refreshed {
+                s.observed_key = Some(s.link.as_mut().unwrap().mouse_key(2)?);
+            }
+            let (result, _, evidence) = s.dispatch_report(job);
+            if guid == 47 {
+                assert!(matches!(result?, Reply::Updated(..)));
+                assert_eq!(*writes.borrow(), [[4, 6], [4, 5]]);
+                continue;
+            }
+            let mut assignment = local_assignment(65);
+            assignment.target = target;
+            assert!(s.dispatch(Job::Assign(assignment, true)).is_err());
+            assert!(
+                writes.borrow().is_empty(),
+                "restoring={restoring}, refreshed={refreshed}, writes={writes:?}"
+            );
+            let error = result.err().expect("stale mouse bank");
+            assert!(format!("{error:#}").contains(if refreshed {
+                "profile changed"
+            } else {
+                "profile was replaced"
+            }));
+            assert_eq!(evidence, Some(WriteEvidence::NotSent));
+        }
+    }
+    Ok(())
 }
 
 fn approved_preview() -> Result<(Session, Writes, Rc<std::cell::Cell<u8>>)> {
@@ -1912,11 +2205,13 @@ fn linked_slot_discovery_is_read_only_and_switch_rechecks_the_picked_identity() 
     assert!(writes.borrow().is_empty());
 
     let ticket = profiles::Switch {
+        overlay: None,
         pid: DOCK,
         mouse: true,
         target: slots[1].clone(),
         from: Some(slots[0].clone()),
         rule: None,
+        temporary: true,
         resume_only: false,
     };
     // The name and number are unchanged, but the profile was replaced.
@@ -1952,26 +2247,83 @@ fn linked_slot_reads_pin_the_same_transport_without_claiming_a_profile_change() 
         let unit = crate::catalog::units::Unit::new(master, b"physical", 1);
         let mut session = Session::default();
         session.usb.push(master);
-        session.arrivals.insert(master, unit);
         if pid != master {
             session.radios.insert(pid, master);
         }
-        let mut req = Request {
-            id: RequestId(1),
-            job: Job::ReadSlots(pid),
-            arrival: None,
-        };
-        assert_eq!(req.job.arrival_pid(), Some(pid));
-        assert_eq!(req.job.profile_pid(), None);
-        assert!(!session.current_request(&req));
-        req.arrival = Some(unit);
-        assert!(session.current_request(&req));
-        session.arrivals.insert(
-            master,
-            crate::catalog::units::Unit::new(master, b"physical", 2),
-        );
-        assert!(!session.current_request(&req));
+        for job in [Job::ReadSlots(pid), Job::ReadMacroStorage(pid)] {
+            session.arrivals.insert(master, unit);
+            let mut req = Request {
+                id: RequestId(1),
+                job,
+                arrival: None,
+            };
+            assert_eq!(req.job.arrival_pid(), Some(pid));
+            assert_eq!(req.job.profile_pid(), None);
+            assert!(!session.current_request(&req));
+            req.arrival = Some(unit);
+            assert!(session.current_request(&req));
+            session.arrivals.insert(
+                master,
+                crate::catalog::units::Unit::new(master, b"physical", 2),
+            );
+            assert!(!session.current_request(&req));
+        }
     }
+}
+
+#[test]
+fn a_dedicated_dpi_edit_keeps_the_key_verified_by_the_local_profile() -> Result<()> {
+    let active = Rc::new(std::cell::Cell::new(2));
+    let replace = Rc::new(std::cell::Cell::new(false));
+    let mut id = 47;
+    let link = two_slot_mouse_with_headers(active, false, {
+        let replace = replace.clone();
+        move || {
+            let current = id;
+            if replace.take() {
+                id += 1;
+            }
+            current
+        }
+    });
+    let (mut session, writes) = recording_session(link);
+    let key = session.observed_key.unwrap();
+    let link = session.link.as_mut().unwrap();
+    let profile = Profile::default();
+    let mut check = link.prepare_apply(Area::Keys, &profile)?;
+    check.pin_live(link, &key)?;
+    let (state, _) = LocalState::switch(link, &check, &key, &profile, None, Some([1600; 2]))?;
+    let mut state = state.unwrap();
+    writes.borrow_mut().clear();
+    replace.set(true);
+    assert!(state.change_dpi(link, &key, [2600; 2]).is_err());
+    assert!(!replace.get());
+    assert!(writes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_same_name_replacement_during_mouse_selection_never_gets_activated() -> Result<()> {
+    let active = Rc::new(std::cell::Cell::new(1));
+    let target = two_slot_mouse(active.clone(), false).mouse_key(2)?;
+    let mut first = Some(47);
+    let link =
+        two_slot_mouse_with_headers(active.clone(), false, move || first.take().unwrap_or(48));
+    let (mut session, writes) = recording_session(link);
+    let ticket = profiles::Switch {
+        overlay: None,
+        pid: DOCK,
+        mouse: true,
+        from: Some(Slot::named(1, "Default")),
+        target,
+        rule: None,
+        temporary: false,
+        resume_only: false,
+    };
+    assert!(session.switch_profile(ticket).is_err());
+    assert_eq!(active.get(), 1);
+    assert!(writes.borrow().is_empty());
+    Ok(())
 }
 
 #[test]
@@ -1980,11 +2332,13 @@ fn header_activates_existing_slot_once_and_rejects_changed_occupants() {
     let active = Rc::new(std::cell::Cell::new(1));
     let (mut session, writes) = recording_session(two_slot_mouse(active.clone(), true));
     let mut select = Switch {
+        overlay: None,
         pid: DOCK,
         mouse: true,
         from: Some(Slot::named(1, "Default")),
         target: Slot::named(2, "Wrong"),
         rule: None,
+        temporary: false,
         resume_only: false,
     };
     assert!(session.switch_profile(select.clone()).is_err());
@@ -1999,6 +2353,85 @@ fn header_activates_existing_slot_once_and_rejects_changed_occupants() {
     assert_eq!(active.get(), 2);
     assert!(session.switch_profile(select).is_err());
     assert_eq!(*writes.borrow(), [[5, 4]]);
+}
+
+// Another controller selects the requested bank while either the receiver
+// refuses to forward our SET or the firmware explicitly rejects it.
+#[derive(Clone, Copy, PartialEq)]
+enum SwitchFailure {
+    BeforeSend,
+    Rejected,
+}
+
+fn refuse_switch(link: Link, active: Rc<std::cell::Cell<u8>>, failure: SwitchFailure) -> Link {
+    struct RefuseSwitch {
+        inner: Box<dyn Transport>,
+        active: Rc<std::cell::Cell<u8>>,
+        failure: SwitchFailure,
+    }
+    impl Transport for RefuseSwitch {
+        fn send(&mut self, p: &[u8; 90]) -> Result<()> {
+            self.send_observed(p, &std::cell::Cell::new(false))
+        }
+        fn send_observed(&mut self, p: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+            if p[6..8] == [5, 4] && self.failure == SwitchFailure::BeforeSend {
+                self.active.set(p[8]);
+                anyhow::bail!("Receiver declined the switch");
+            }
+            self.inner.send_observed(p, written)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut reply = self.inner.recv()?;
+            if reply[6..8] == [5, 4] {
+                reply[0] = 3;
+            }
+            Ok(reply)
+        }
+    }
+    Link {
+        pid: link.pid,
+        io: Box::new(RefuseSwitch {
+            inner: link.io,
+            active,
+            failure,
+        }),
+    }
+}
+
+#[test]
+fn a_matching_selector_after_a_refusal_does_not_approve_a_switch() -> Result<()> {
+    for failure in [SwitchFailure::BeforeSend, SwitchFailure::Rejected] {
+        let active = Rc::new(std::cell::Cell::new(1));
+        let (mut session, writes) = recording_session(two_slot_mouse(active.clone(), false));
+        let link = session.link.take().unwrap();
+        session.link = Some(refuse_switch(link, active.clone(), failure));
+        let (reply, status, write) = session.dispatch_report(Job::Switch(profiles::Switch {
+            overlay: None,
+            pid: DOCK,
+            mouse: true,
+            from: Some(Slot::named(1, "Default")),
+            target: Slot::named(2, "Second"),
+            rule: None,
+            temporary: false,
+            resume_only: false,
+        }));
+        assert!(matches!(reply?, Reply::Switched(Err(_))));
+        assert_eq!(active.get(), 2);
+        assert_eq!(session.observed_slot, Some(1));
+        match failure {
+            SwitchFailure::BeforeSend => {
+                assert!(writes.borrow().is_empty());
+                assert!(status.is_none());
+                assert_eq!(write, Some(WriteEvidence::NotSent));
+            }
+            SwitchFailure::Rejected => {
+                assert_eq!(*writes.borrow(), [[5, 4]]);
+                assert_eq!(status.and_then(|s| s.code_for(DOCK)), Some(3));
+                assert_eq!(write, None);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -2346,7 +2779,7 @@ fn dock_population_change_does_not_release_a_naga_on_its_own_receiver() -> Resul
 #[test]
 fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock(false));
-    session.power = (Some(90), false);
+    session.power = (Some(90), crate::catalog::Charge::Known(false));
     session.policy = Some(RatePolicy::default_bank(Profile {
         smart: true,
         ..Profile::default()
@@ -2383,7 +2816,7 @@ fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<
     session.retire_missing_dock_mouse(&scan);
     assert!(session.link.is_none() && session.policy.is_none());
     assert!(session.observed_slot.is_none() && session.rate.is_none());
-    assert_eq!(session.power, (None, false));
+    assert_eq!(session.power, (None, crate::catalog::Charge::Unavailable));
     assert!(writes.borrow().is_empty());
 
     let mut direct = crate::simulation::mock(false);
@@ -2435,10 +2868,12 @@ fn shared_dock_profile_keeps_other_controls_and_never_arms_a_read_only_rate() ->
         };
         session.policy = Some(RatePolicy::default_bank(rule.clone()));
         let result = session.switch_profile(profiles::Switch {
+            overlay: None,
             pid: DOCK,
             target: key.clone(),
             from: Some(key.clone()),
             mouse: true,
+            temporary: false,
             resume_only: true,
             rule: Some(Box::new(rule)),
         })?;
@@ -2475,10 +2910,12 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
     }
     let key = Slot::named(1, "Default");
     let resume = profiles::Switch {
+        overlay: None,
         pid: DOCK,
         target: key.clone(),
         from: Some(key),
         mouse: true,
+        temporary: false,
         resume_only: true,
         rule: Some(Box::new(rule)),
     };
@@ -2487,13 +2924,13 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
         matches!(result.active,profiles::Active::Mouse(s) if s.profile.smart && s.profile.game_hz==8000)
     );
     assert_eq!(
-        session
-            .policy
-            .as_ref()
-            .unwrap()
-            .profile
-            .desired(None, false, true, "game.exe"),
-        8000
+        session.policy.as_ref().unwrap().profile.desired(
+            None,
+            crate::catalog::Charge::Known(false),
+            true,
+            "game.exe"
+        ),
+        Some(8000)
     );
     active.set(2);
     assert!(session.switch_profile(resume).is_err());

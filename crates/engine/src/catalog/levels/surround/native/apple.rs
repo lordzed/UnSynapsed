@@ -1,9 +1,9 @@
 //! macOS playback monitor. A tap-only private aggregate contains no input
 //! subdevices, including when a physical output has a microphone. The only
 //! device opened directly for input is the explicit BlackHole 16ch loopback.
-//! https://existential.audio/blackhole/
-//! https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps
-//! https://developer.apple.com/documentation/coreaudio/catapdescription/init(excludingprocesses:deviceuid:stream:)
+//! <https://existential.audio/blackhole/>
+//! <https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps>
+//! <https://developer.apple.com/documentation/coreaudio/catapdescription/init(excludingprocesses:deviceuid:stream:)>
 use super::{Shared, Tap};
 use crate::catalog::levels::surround::system::Loopback;
 use anyhow::{Context, Result, bail, ensure};
@@ -322,8 +322,8 @@ fn source(id: &str, purpose: Purpose) -> Result<Source> {
             );
         }
         ensure!(
-            (2..=8).contains(&n),
-            "Choose a stereo or multichannel output with up to eight channels."
+            matches!(n, 2..=8 | 12),
+            "Choose stereo, 5.1, 7.1 or mapped 7.1.4 PCM as the source format."
         );
         // Device taps capture one selected stream. A multi-stream device's
         // overall preferred layout may include unrelated output streams.
@@ -820,7 +820,7 @@ pub(super) fn listen(
     })));
     listener.check()?;
     if let Some(m) = &shared.meters {
-        m.set_channels(map.channels());
+        m.set_map(map.present());
     }
     Ok((listener, outputs))
 }

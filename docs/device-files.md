@@ -22,7 +22,7 @@ The [Basilisk V3 Pro](../devices/models/basilisk-v3-pro.toml) illustrates why co
 | `[features]` | Mouse, keyboard and power controls that the device has |
 | `[lighting]` | `chroma` for colors and effects, `brightness`, `logo`, `map` for individual LEDs or zones, `smart_dimming` for the active profile’s firmware setting and `windows_lighting` if Windows can take over. `layouts` are keyboard layout numbers. |
 | `[memory]` | Onboard protocol, slot count and storable actions. `rz25` names the common Razer protocol. A `source` of `mw` refers to the Razer device manifests. |
-| `[cooling]` | Laptop performance modes, on which power they work, whether they offer a fan speed (`set_rpm`) or CPU and GPU levels (`set_levels`), and reference fan speeds |
+| `[cooling]` | Laptop performance modes, power sources, fan speed control (`set_rpm`), CPU and GPU levels (`set_levels`), the extra CPU Boost level (`cpu_boost`) and reference fan speeds |
 | `[quirks]` | Named exceptions that the code knows, such as the Max Fan switch of some Blades |
 | `[[tests]]` | Who tried what, on which connection, and what happened |
 
@@ -40,7 +40,9 @@ IDs are hexadecimal text, as in the tables. The `transaction_id` identifies the 
 | `hyperflux` | The HyperFlux V2 mat, which has other limits than the docks |
 | `bluetooth` | Bluetooth |
 
-Each entry names its connection ID. A direct connection without an `interface` is identification only. For `dock` and `hyperflux`, the paired receiver supplies the interface.
+Each entry names its connection ID. For USB controls, list the `interface`. For `dock` and `hyperflux`, the paired receiver supplies the interface.
+
+Bluetooth entries use a separate `gatt` table. An ID alone means identification only. For example, `bluetooth = { id = "00AC", gatt = { battery = "known" } }` declares a Bluetooth battery reader. Add `sleep` and `low_battery_warning` only where the Bluetooth product module provides the corresponding power commands. Qualify them independently under `features.sleep` and `features.low_battery_warning`. For a profile 1 DPI table use `dpi_stages` and `features.dpi_stages`. A Bluetooth table has a separate readback and layout check. A test of that reader uses `connection = "bluetooth"` and `covers = ["features.battery"]`. For a built-in lighting effect, use `presets = "known"` in `gatt` and `lighting.presets` for that test. USB settings and test results never carry over to Bluetooth.
 
 Use a single value when all supported connections share it, or supply separate values by connection. This applies to `status`, `protocol`, `max`, `lights` and `transaction_id`. For example, the Basilisk file uses `max = 30000` for DPI and `max = { dock = 4000 }` for fast polling. Profile polling takes no `max`. An omitted `transaction_id` inherits the connection’s ID.
 

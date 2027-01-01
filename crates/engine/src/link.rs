@@ -4,9 +4,15 @@ pub(crate) mod collections;
 pub mod commands;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod macos;
-use crate::model::*;
-use anyhow::{Context, Result, bail, ensure};
-use std::{thread, time::Duration};
+use crate::{catalog::units::Unit, model::*};
+#[cfg(not(target_os = "macos"))]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::Duration,
+};
 pub trait Transport {
     fn mixer_effect(
         &mut self,
@@ -28,6 +34,19 @@ pub trait Transport {
             written.set(true);
         }
         self.send(data)
+    }
+    /// A receiver runs its own checks before passing this final permission
+    /// check to the underlying transport. A cancellation is always unsent.
+    fn send_guarded(
+        &mut self,
+        data: &[u8; 90],
+        written: &std::cell::Cell<bool>,
+        check: Option<WriteCheck<'_>>,
+    ) -> Result<()> {
+        if let Some(check) = check {
+            check()?;
+        }
+        self.send_observed(data, written)
     }
     fn recv(&mut self) -> Result<[u8; 90]>;
 }
@@ -69,14 +88,24 @@ impl Transport for hidapi::HidDevice {
     }
 }
 
+#[derive(Debug)]
+struct ShortReply(usize);
+impl std::fmt::Display for ShortReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Short HID response ({})", self.0)
+    }
+}
+impl std::error::Error for ShortReply {}
+
 #[cfg(not(target_os = "macos"))]
 fn unnumbered_reply(wire: &[u8; 91], n: usize) -> Result<[u8; 90]> {
     // HIDAPI 0.15 windows/hid.c, hid_get_report, adds a byte for ID 0.
     // Some Windows stacks already counted that byte (Naga Epic Chroma
     // Dock, 003F). Only the count changes. Keep the exact same buffer,
     // offsets and Link checks for checksum, transaction, command and status.
-    ensure!(n >= wire.len(), "Short HID response ({n})");
+    // A numbered packet isn't a fragment of this feature report.
     ensure!(wire[0] == 0, "Invalid HID report");
+    ensure!(n >= wire.len(), ShortReply(n));
     ensure!(
         n == wire.len() || (cfg!(windows) && n == wire.len() + 1),
         "Invalid report length"
@@ -123,9 +152,10 @@ pub fn open_interface(
     interface: i32,
     fallback: Option<(u16, u16)>,
 ) -> Result<Box<dyn Transport>> {
-    let api = hidapi::HidApi::new()?;
+    let api = crate::catalog::units::usb_hid_api()?;
     let found = api
         .device_list()
+        .filter(|d| !cfg!(windows) || !matches!(d.bus_type(), hidapi::BusType::Bluetooth))
         .filter(|d| crate::catalog::units::hid(d))
         .filter(|d| {
             d.vendor_id() == 0x1532
@@ -174,9 +204,10 @@ pub fn open_interface(
         found.all(|other| d.path() == other.path()),
         "Multiple matching interfaces. Connect only one receiver of this type"
     );
-    Ok(Box::new(crate::catalog::units::open_hid(d, &api).context(
-        "Unable to open HID device. Check device permissions",
-    )?))
+    Ok(Box::new(
+        crate::catalog::units::open_usb_hid(d, &api)
+            .context("Unable to open HID device. Check device permissions")?,
+    ))
 }
 #[cfg(target_os = "macos")]
 pub use crate::mac::open_interface;
@@ -205,10 +236,27 @@ fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
 /// rzDevice25 rotates the transaction counters in the low five bits.
 /// Only for devices addressed directly on the base transaction channel.
 pub(crate) fn fresh_transaction() -> u8 {
-    use std::sync::atomic::{AtomicU8, Ordering};
     static NEXT: AtomicU8 = AtomicU8::new(0);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v + 1) % 31))
-        .unwrap()
+    take_transaction(&NEXT)
+}
+
+fn take_transaction(next: &AtomicU8) -> u8 {
+    // Links stay on their worker. Another device can use all 30 other
+    // IDs between consecutive reads here. Skip a repeated ID inside the
+    // atomic update to reserve the next distinct ID across workers.
+    thread_local! {
+        static LAST: std::cell::Cell<u8> = const { std::cell::Cell::new(0x1f) };
+    }
+    let last = LAST.get();
+    let choose = |v| if v == last { (v + 1) % 31 } else { v };
+    let start = next
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some((choose(v) + 1) % 31)
+        })
+        .unwrap();
+    let id = choose(start);
+    LAST.set(id);
+    id
 }
 
 pub struct Link {
@@ -223,12 +271,65 @@ pub enum EditWrite {
     Acknowledged,
 }
 
+pub type WriteCheck<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
+
+struct TrackedWrite<'a> {
+    sent: &'a std::cell::Cell<bool>,
+    check: Option<WriteCheck<'a>>,
+}
+
+struct ShortcutWrite {
+    pid: u16,
+    check: Option<WriteCheck<'static>>,
+}
+
 thread_local! {
     static EDIT_WRITE: std::cell::Cell<Option<EditWrite>> = const { std::cell::Cell::new(None) };
+    static SHORTCUT_WRITE: std::cell::RefCell<Option<ShortcutWrite>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn edit_write() -> Option<EditWrite> {
     EDIT_WRITE.get()
+}
+
+/// Check a shortcut after the last read, including any mode-slider query.
+/// A dial burst arms one check per output. Once the first transfer starts,
+/// the remaining channels, readback and recovery can finish independently.
+pub fn with_shortcut_write<T>(
+    pid: u16,
+    check: impl FnOnce() -> Result<()> + 'static,
+    action: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ShortcutWrite>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHORTCUT_WRITE.set(self.0.take());
+        }
+    }
+    let _scope = Restore(SHORTCUT_WRITE.replace(Some(ShortcutWrite {
+        pid,
+        check: Some(Box::new(check)),
+    })));
+    action()
+}
+
+/// Also used by lighting transports that bypass Link. Keep a canceled
+/// output blocked until its scope ends: undoing an in-memory program edit
+/// may itself try to present a frame even though nothing was sent.
+pub(crate) fn start_shortcut_write(pid: u16) -> Result<()> {
+    let pending = SHORTCUT_WRITE.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .filter(|guard| guard.pid == pid)
+            .map(|guard| guard.check.take())
+    });
+    if let Some(check) = pending {
+        let Some(check) = check else {
+            bail!("The request expired. Confirm again.");
+        };
+        check()?;
+        SHORTCUT_WRITE.set(None);
+    }
+    Ok(())
 }
 
 /// Reviewed edits run synchronously on one worker. Observe the last SET
@@ -243,6 +344,26 @@ pub fn observe_edit<T>(edit: impl FnOnce() -> T) -> (T, EditWrite) {
     }
     let _scope = Restore(EDIT_WRITE.replace(Some(EditWrite::NotSent)));
     (edit(), EDIT_WRITE.get().unwrap_or(EditWrite::Attempted))
+}
+
+/// Observe an edit containing a single SET plus any preflight and readback
+/// queries. Keep the outer worker's last transfer intact on preflight failure.
+/// Return the separate recovery decision because a rejected SET was sent,
+/// whereas an unsuccessful GET after an acknowledged SET cannot undo it.
+pub(crate) fn track_edit<T>(
+    pid: u16,
+    edit: impl FnOnce() -> Result<T>,
+) -> (Result<T>, EditWrite, bool) {
+    let (result, progress) = observe_edit(edit);
+    if progress != EditWrite::NotSent && edit_write().is_some() {
+        EDIT_WRITE.set(Some(progress));
+    }
+    let changed = match progress {
+        EditWrite::NotSent => false,
+        EditWrite::Attempted => !rejected_write(pid, &result),
+        EditWrite::Acknowledged => true,
+    };
+    (result, progress, changed)
 }
 
 /// A matching, checksum-validated rejection. Preserve the usual diagnostic
@@ -271,6 +392,14 @@ impl std::fmt::Display for DeviceStatus {
     }
 }
 impl std::error::Error for DeviceStatus {}
+
+fn rejected_write<T>(pid: u16, result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| {
+        error.downcast_ref::<DeviceStatus>().is_some_and(|status| {
+            status.op < 128 && status.code_for(pid).is_some_and(|code| code != 4)
+        })
+    })
+}
 
 // Hybrid's UI LED reader and worker-owned mode guard open separate handles
 // to the same feature-report collection. A SET/GET pair must not interleave
@@ -338,7 +467,81 @@ impl std::fmt::Display for RegionsUnavailable {
     }
 }
 impl std::error::Error for RegionsUnavailable {}
+enum ReplyData {
+    Declared,
+    AllowEmptyDockButton,
+    HyperPollingChips,
+}
+
+/// Delay the first GET_FEATURE and subsequent reads independently. A
+/// flash operation may take longer than a routine button query.
+struct ReplyPacing {
+    polls: u8,
+    first: u64,
+    interval: u64,
+}
+
+impl ReplyPacing {
+    fn new(pid: u16, class: u8, op: u8, len: u8, receiver_owner: bool, lancehead: bool) -> Self {
+        let assignment = (class, op, len) == (2, 0x0c, 10);
+        let catalog_button = (class, op, len) == (2, 0x8c, 10)
+            && crate::catalog::PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| p.family == "Mouse" && !p.dedicated());
+        let profile_write = class == 5 && op < 128;
+        let dock_write = pid == DOCK && (assignment || profile_write || (class, op) == (0, 4));
+        let interval = if dock_write {
+            25
+        } else if class == 6 && op < 128 {
+            35
+        } else if assignment || catalog_button {
+            5
+        } else if class == 2 {
+            3
+        } else {
+            6
+        };
+        // Lancehead TE needs at least 15 ms during flash activity.
+        // Do not shorten the longer wait for macro writes.
+        let interval = if lancehead {
+            interval.max(15)
+        } else {
+            interval
+        };
+        let first = if profile_write {
+            if lancehead { 80 } else { 50 }
+        } else if receiver_owner {
+            35
+        } else {
+            interval
+        };
+        // One radio round trip for the owner query without increasing
+        // the existing polling budget (35 + 16 * 6 instead of 22 * 6).
+        let polls = if dock_write {
+            10
+        } else if receiver_owner {
+            17
+        } else {
+            22
+        };
+        Self {
+            polls,
+            first,
+            interval,
+        }
+    }
+
+    fn delay(&self, poll: u8) -> u64 {
+        if poll == 0 { self.first } else { self.interval }
+    }
+}
+
 impl Link {
+    /// Only this wired endpoint has the FW 01.03 reply quirks.
+    pub(crate) fn direct_lancehead_te(&self) -> bool {
+        self.pid == 0x0060 && self.io.paired_receiver().is_none()
+    }
+
     pub fn connect(pid: u16) -> Result<Self> {
         let r = ROUTES
             .iter()
@@ -358,17 +561,78 @@ impl Link {
         Ok(())
     }
     pub fn request(&mut self, tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<Vec<u8>> {
-        self.exchange(tx, (class, op), len, args, false, None)
+        self.exchange(tx, (class, op), len, args, ReplyData::Declared, None)
     }
-    /// Track a live button SET only when the transport can forward it.
-    /// A lost reply and a receiver declining the write need different recovery.
-    pub(crate) fn set_live_button(
+
+    // This receiver declares the first four bytes while populating the
+    // second chip's version in the same checksummed feature report.
+    pub(super) fn hyperpolling_chips(&mut self) -> Result<[u8; 8]> {
+        ensure!(
+            self.pid == crate::pairing::HYPERPOLLING && self.io.paired_receiver().is_none(),
+            "Unsupported connection"
+        );
+        let data = self.exchange(BASE, (0, 0x87), 4, &[], ReplyData::HyperPollingChips, None)?;
+        data.try_into()
+            .map_err(|_| anyhow::anyhow!("Incomplete firmware version"))
+    }
+    /// Track a single complete SET separately from the enclosing edit. A
+    /// local refusal or a matching device rejection cannot justify recovery
+    /// even if another editor later supplies exactly the requested value.
+    /// Status 4 can mean a USB timeout, so preserve it for guarded readback.
+    pub(crate) fn set_tracked(
+        &mut self,
+        tx: u8,
+        command: (u8, u8),
+        args: &[u8],
+        record: impl FnOnce(),
+    ) -> Result<()> {
+        self.set_guarded(tx, command, args, None, record)
+    }
+
+    pub(crate) fn set_guarded(
+        &mut self,
+        tx: u8,
+        command: (u8, u8),
+        args: &[u8],
+        check: Option<WriteCheck<'_>>,
+        record: impl FnOnce(),
+    ) -> Result<()> {
+        let sent = std::cell::Cell::new(false);
+        ensure!(command.1 < 128, "Invalid write");
+        let result = self.exchange(
+            tx,
+            command,
+            u8::try_from(args.len())?,
+            args,
+            ReplyData::Declared,
+            Some(TrackedWrite { sent: &sent, check }),
+        );
+        if sent.get() && !rejected_write(self.pid, &result) {
+            record();
+        }
+        result.map(drop)
+    }
+    /// One assignment always has a three-byte address and seven-byte action.
+    pub(crate) fn set_button_report(
         &mut self,
         args: &[u8; 10],
+        pending: &std::cell::Cell<bool>,
+    ) -> Result<()> {
+        self.set_tracked(MOUSE, (2, 12), args, || pending.set(true))
+    }
+    /// Each report in a multi-step controller edit owns its own recovery.
+    /// A transport refusal before sending must not look like a lost reply.
+    pub(crate) fn set_controller_report(
+        &mut self,
+        op: u8,
+        args: &[u8],
         written: &std::cell::Cell<bool>,
     ) -> Result<()> {
-        self.exchange(MOUSE, (2, 12), 10, args, false, Some(written))?;
-        Ok(())
+        ensure!(
+            matches!((op, args.len()), (5, 9) | (6 | 0x15, 3) | (0x13 | 0x16, 4)),
+            "Unsupported controller setting"
+        );
+        self.set_tracked(0, (12, op), args, || written.set(true))
     }
     /// A single, fixed seat haptics preview. Like Chroma rows, stream
     /// frames are sent without polling for an acknowledgement or retrying.
@@ -384,14 +648,28 @@ impl Link {
     /// One complete RGB row, volatile profile and all regions only. Razer
     /// does not read an acknowledgement between these reports.
     pub(crate) fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+        if self.pid == 0x1013 {
+            // SagePC splits its one 32-pixel row at the 25-pixel packet
+            // boundary. Never expose an arbitrary offset or a partial strip.
+            ensure!(
+                tx == 0 && row == 0 && rgb.len() == 96 && self.io.paired_receiver().is_none(),
+                "Invalid RGB row"
+            );
+            self.lighting_part(0, 0, 0, &rgb[..75])?;
+            return self.lighting_part(0, 0, 25, &rgb[75..]);
+        }
         ensure!(
             row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
             "Invalid RGB row"
         );
+        self.lighting_part(tx, row, 0, rgb)
+    }
+    fn lighting_part(&mut self, tx: u8, row: u8, start: u8, rgb: &[u8]) -> Result<()> {
         let mut data = [0; 80];
         let len = 5 + rgb.len();
         data[2] = row;
-        data[4] = (rgb.len() / 3 - 1) as u8;
+        data[3] = start;
+        data[4] = start + (rgb.len() / 3 - 1) as u8;
         data[5..len].copy_from_slice(rgb);
         #[cfg(any(windows, test))]
         let _gate = hybrid_report_gate(self.pid)
@@ -408,6 +686,7 @@ impl Link {
     /// Select custom mode again after the rows of a changed frame. Like the
     /// rows, this is sent once and nobody waits for an acknowledgement.
     pub(crate) fn show_lighting_rows(&mut self, tx: u8) -> Result<()> {
+        crate::catalog::mode_slider::require_windows(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
         self.io.send(&packet(tx, 15, 2, 6, &[0, 0, 8])?)?;
         thread::sleep(Duration::from_millis(5));
@@ -427,7 +706,12 @@ impl Link {
         Ok(())
     }
     pub(super) fn assignment_sample(&mut self, address: &[u8; 3], strict: bool) -> Result<Vec<u8>> {
-        self.exchange(MOUSE, (2, 0x8c), 10, address, !strict, None)
+        let data = if strict {
+            ReplyData::Declared
+        } else {
+            ReplyData::AllowEmptyDockButton
+        };
+        self.exchange(MOUSE, (2, 0x8c), 10, address, data, None)
     }
     fn exchange(
         &mut self,
@@ -435,10 +719,17 @@ impl Link {
         (class, op): (u8, u8),
         len: u8,
         args: &[u8],
-        allow_empty: bool,
-        written: Option<&std::cell::Cell<bool>>,
+        data: ReplyData,
+        mut tracked: Option<TrackedWrite<'_>>,
     ) -> Result<Vec<u8>> {
+        let tx = crate::pairing::turret::address(self)
+            .unwrap_or_else(|| crate::pairing::original::control_address(self, tx, class, op));
         let cmd = packet(tx, class, op, len, args)?;
+        // Includes linked profiles and restores, which can outlive a UI read.
+        // The slider query is itself a GET. Acquire any report gate afterwards.
+        if op < 128 {
+            crate::catalog::mode_slider::require_windows(self)?;
+        }
         #[cfg(any(windows, test))]
         let mut cmd = cmd;
         #[cfg(any(windows, test))]
@@ -452,7 +743,10 @@ impl Link {
         // layer can echo layer 1 with the checksum for layer 0. Accept only
         // this exact empty frame on three separate GETs. Strict reads (in
         // particular macro deletion) always require a valid original frame.
-        let empty = if allow_empty && self.pid == DOCK && matches!(args, [0..=5, 128, 1]) {
+        let empty = if matches!(data, ReplyData::AllowEmptyDockButton)
+            && self.pid == DOCK
+            && matches!(args, [0..=5, 128, 1])
+        {
             let mut reply = packet(MOUSE, 2, 0x8c, 10, &[args[0], 128, 0])?;
             reply[0] = 2;
             reply[10] = 1;
@@ -477,6 +771,8 @@ impl Link {
             && crate::catalog::dynamic_lighting::receiver_query(self);
         #[cfg(not(any(windows, test)))]
         let receiver_owner = false;
+        let lancehead = self.direct_lancehead_te();
+        let pacing = ReplyPacing::new(self.pid, class, op, len, receiver_owner, lancehead);
         for attempt in 1..=attempts {
             // A receiver can keep returning a stale Force Chroma reply.
             // Retain the registered ID on the first try, then spend only
@@ -489,70 +785,71 @@ impl Link {
             // A live lighting job may lose permission during a preceding
             // read. Never interrupt a GET, an acknowledgement or readback.
             if op < 128 {
-                if class == 0x0f && matches!(op, 2..=4) {
-                    crate::catalog::scenes::require_device_management(self.pid)?;
-                } else {
-                    crate::catalog::scenes::require_transport_management(self.pid)?;
-                }
-                if EDIT_WRITE.get().is_some() {
+                let pid = self.pid;
+                let permission = move || {
+                    if class == 0x0f && matches!(op, 2..=4) {
+                        crate::catalog::scenes::require_device_management(pid)
+                    } else {
+                        crate::catalog::scenes::require_transport_management(pid)
+                    }
+                };
+                permission()?;
+                let shortcut = SHORTCUT_WRITE
+                    .with_borrow(|slot| slot.as_ref().is_some_and(|guard| guard.pid == pid));
+                let editing = EDIT_WRITE.get().is_some();
+                if editing || tracked.is_some() || shortcut {
                     let observed = std::cell::Cell::new(false);
-                    let flag = written.unwrap_or(&observed);
-                    let sent = self.io.send_observed(&cmd, flag);
-                    if flag.get() {
+                    let flag = tracked.as_ref().map_or(&observed, |t| t.sent);
+                    let mut check = tracked.as_mut().and_then(|t| t.check.take());
+                    if shortcut {
+                        check = Some(Box::new(move || {
+                            if let Some(check) = check {
+                                check()?;
+                            }
+                            start_shortcut_write(pid)?;
+                            // Lighting can be revoked while probing the receiver
+                            // or draining the power listener.
+                            permission()
+                        }));
+                    }
+                    let sent = self.io.send_guarded(&cmd, flag, check);
+                    if editing && flag.get() {
                         EDIT_WRITE.set(Some(EditWrite::Attempted));
                     }
                     sent?;
-                } else if let Some(written) = written {
-                    self.io.send_observed(&cmd, written)?;
                 } else {
                     self.io.send(&cmd)?;
                 }
             } else {
                 self.io.send(&cmd)?;
             }
-            // Button SETs through the dock need time to reach the mouse.
-            // Poll for its reply without sending the assignment a second time.
-            let assignment = class == 2 && op == 12 && len == 10;
-            let catalog_button = (class, op, len) == (2, 0x8c, 10)
-                && crate::catalog::PRODUCTS
-                    .get(&self.pid)
-                    .is_some_and(|p| p.family == "Mouse" && !p.dedicated());
-            let profile_write = class == 5 && op < 128;
-            let dock_write =
-                (assignment || profile_write || (class, op) == (0, 4)) && self.pid == DOCK;
-            // Give the wireless lighting owner query one radio round trip
-            // before HidD_GetFeature, within the existing polling budget
-            // (35 + 16 * 6 ms instead of 22 * 6 ms).
-            let polls = if dock_write {
-                10
-            } else if receiver_owner {
-                17
-            } else {
-                22
-            };
-            for poll in 0..polls {
-                // Scripted replies are ready when recv() is called. Keep the
-                // real transport's timing and every retry limit unchanged.
+            for poll in 0..pacing.polls {
                 if !crate::TEST_SUPPORT {
-                    thread::sleep(Duration::from_millis(if profile_write && poll == 0 {
-                        50
-                    } else if receiver_owner && poll == 0 {
-                        35
-                    } else if dock_write {
-                        25
-                    } else if assignment || catalog_button {
-                        // rzDevice25 waits 5 ms before reading and between polls,
-                        // including consecutive single-button layer GETs.
-                        5
-                    } else if class == 6 && op < 128 {
-                        35
-                    } else if class == 2 {
-                        3
-                    } else {
-                        6
-                    }));
+                    thread::sleep(Duration::from_millis(pacing.delay(poll)));
                 }
-                let b = self.io.recv()?;
+                let b = match self.io.recv() {
+                    Ok(b) => b,
+                    // FW 01.03 can split a feature reply into 64 and 26
+                    // bytes, plus the report ID. Discard fragments. Never
+                    // send a SET twice or combine pieces from different polls.
+                    Err(e)
+                        if lancehead
+                            && matches!(
+                                e.downcast_ref::<ShortReply>(),
+                                Some(ShortReply(65 | 27))
+                            ) =>
+                    {
+                        if op >= 128 && attempt < attempts {
+                            empty_reads = 0;
+                            break;
+                        }
+                        if poll + 1 < pacing.polls {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if b[1] != cmd[1] || b[6..8] != cmd[6..8] || b[5] > 80 {
                     continue;
                 }
@@ -661,8 +958,17 @@ impl Link {
                             if !matches {
                                 break;
                             }
-                        } else if EDIT_WRITE.get() == Some(EditWrite::Attempted) {
-                            EDIT_WRITE.set(Some(EditWrite::Acknowledged));
+                        } else {
+                            if EDIT_WRITE.get() == Some(EditWrite::Attempted) {
+                                EDIT_WRITE.set(Some(EditWrite::Acknowledged));
+                            }
+                            if lancehead && !crate::TEST_SUPPORT {
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                        }
+                        if matches!(data, ReplyData::HyperPollingChips) {
+                            ensure!(matches!(b[5], 4 | 8 | 80), "Incomplete firmware version");
+                            return Ok(b[8..16].to_vec());
                         }
                         return Ok(reply.to_vec());
                     }
@@ -708,33 +1014,16 @@ impl Link {
     }
     /// Check the actual receiver before arming a rule or writing a rate.
     /// A sleeping second device still occupies a radio slot.
-    pub fn polling_limit(&mut self) -> Result<u16> {
+    pub(crate) fn polling_peer(&mut self) -> Result<Option<u16>> {
         if self.pid != DOCK {
-            return Ok(u16::MAX);
+            return Ok(None);
         }
         let list = commands::PAIRED_DEVICES.read_on(self, BASE, 80, &[])?;
         ensure!(
             paired(&list, DONGLE),
             "Dock has no matching awake mouse. Check pairing and wake the mouse"
         );
-        Ok(crate::catalog::polling::limit(
-            self.pid,
-            None,
-            !alone(&list, DONGLE),
-        ))
-    }
-    pub(crate) fn check_polling_link(&mut self, hz: u16) -> Result<()> {
-        let limit = self.polling_limit()?;
-        ensure!(
-            hz <= limit,
-            "Rates above 1,000 Hz require the mouse to be the only device paired to this dock"
-        );
-        if self.pid == DOCK && limit == 1000 {
-            // A readable saved bank alone must never authorize a stored
-            // write when selector zero rejects high-speed polling (#40).
-            self.polling().context("Cannot verify polling")?;
-        }
-        Ok(())
+        Ok(peer(&list, DONGLE))
     }
     pub fn verify(&mut self) -> Result<()> {
         if let Some(expected) = route(self.pid).paired() {
@@ -757,13 +1046,12 @@ impl Link {
 }
 // Polling does not need the empty slots that a pairing review requires.
 // Accept either a single listed mouse or a mouse and an empty record.
-fn alone(a: &[u8], expected: u16) -> bool {
-    paired(a, expected)
-        && a[1..1 + 3 * usize::from(a[0])]
-            .chunks_exact(3)
-            .filter(|row| *row != [0, 255, 255])
-            .count()
-            == 1
+// Called only on a checked list. A sleeping keyboard still shares bandwidth.
+fn peer(a: &[u8], expected: u16) -> Option<u16> {
+    a[1..1 + 3 * usize::from(a[0])]
+        .chunks_exact(3)
+        .map(|row| u16::from_be_bytes([row[1], row[2]]))
+        .find(|&id| id != expected && id != u16::MAX)
 }
 fn paired(a: &[u8], expected: u16) -> bool {
     let Some(&n) = a.first() else { return false };
@@ -787,25 +1075,46 @@ fn paired(a: &[u8], expected: u16) -> bool {
                 return false;
             }
             found = true;
-        } else if !crate::pairing::keyboard(id) {
+        } else if !crate::pairing::keyboard(id) || !crate::pairing::supports(DOCK, id) {
             return false;
         }
     }
     found
 }
+
+#[cfg(not(target_os = "macos"))]
+fn native_hid_presence(pid: u16, bus: hidapi::BusType) -> bool {
+    if cfg!(windows) {
+        // A departing Bluetooth interface can lose its bus metadata during
+        // enumeration. Only the paired-device list can establish its presence.
+        !matches!(bus, hidapi::BusType::Bluetooth)
+            && !crate::catalog::PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| p.bluetooth_address())
+    } else {
+        // Some controllers reuse the USB PID on Bluetooth (Serval).
+        !matches!(bus, hidapi::BusType::Bluetooth)
+            || !crate::catalog::gamepad::input::supported(pid)
+    }
+}
+
 pub fn connected() -> Result<Vec<u16>> {
+    let (pids, bluetooth) = connected_with_bluetooth()?;
+    bluetooth?;
+    Ok(pids)
+}
+
+// Keep the paired snapshot fallible independently of native devices.
+pub(crate) fn connected_with_bluetooth() -> Result<(Vec<u16>, Result<Vec<Unit>>)> {
     #[cfg(not(target_os = "macos"))]
-    let api = hidapi::HidApi::new()?;
+    let api = crate::catalog::units::hid_inventory()?;
     #[cfg(not(target_os = "macos"))]
     let mut pids = api
-        .device_list()
-        .filter(|d| crate::catalog::units::hid(d))
+        .iter()
+        .flat_map(|api| api.device_list())
         .filter(|d| d.vendor_id() == 0x1532)
-        // Some controllers reuse the USB PID on Bluetooth (Serval).
-        .filter(|d| {
-            !matches!(d.bus_type(), hidapi::BusType::Bluetooth)
-                || !crate::catalog::gamepad::input::supported(d.product_id())
-        })
+        .filter(|d| native_hid_presence(d.product_id(), d.bus_type()))
+        .filter(|d| crate::catalog::units::hid(d))
         .map(|d| d.product_id())
         .collect::<Vec<_>>();
     #[cfg(target_os = "macos")]
@@ -814,24 +1123,29 @@ pub fn connected() -> Result<Vec<u16>> {
     // Only their own discovery paths can identify a connected model.
     pids.retain(|&pid| pid != 0x30a && crate::catalog::display::port(pid).is_none());
     #[cfg(not(target_os = "macos"))]
-    if crate::catalog::asrock::present(&api) {
+    if api
+        .as_ref()
+        .is_some_and(|api| crate::catalog::asrock::present(api))
+    {
         pids.push(0x30a);
     }
-    pids.extend(crate::catalog::ble::connected());
+    let bluetooth = crate::catalog::ble::known_units();
+    pids.extend(bluetooth.iter().flatten().map(|unit| unit.pid));
     pids.extend(crate::catalog::serial::connected());
     pids.extend(crate::catalog::camera::connected());
     pids.extend(crate::catalog::display::connected());
     pids.extend(crate::catalog::microphone::connected());
     pids.sort_unstable();
     pids.dedup();
-    Ok(pids)
+    Ok((pids, bluetooth))
 }
-/// Only for unclassified products and ambiguous receiver IDs. Descriptors
-/// can help identify a device but cannot select a child or grant a route.
+/// Unclassified products, ambiguous receivers and three revision-sensitive
+/// wired mice. Descriptors cannot select a child or authorize a command.
 pub(crate) fn needs_usb_identity(pid: u16) -> bool {
-    crate::catalog::PRODUCTS
-        .get(&pid)
-        .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
+    matches!(pid, 0x0013 | 0x0016 | 0x0029)
+        || crate::catalog::PRODUCTS
+            .get(&pid)
+            .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
 }
 
 /// USB strings are untrusted. Keep ordinary factory product labels and
@@ -852,23 +1166,33 @@ pub(crate) fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String 
     format!(" · USB product {name} · bcdDevice {revision}")
 }
 
+fn inventory_support(p: &crate::catalog::Product) -> String {
+    // Windows PowerShell pipes can decode UTF-8 separators in an OEM code
+    // page. Keep the CLI separators ASCII without changing UI typography.
+    let mut support = p.support().replace(" · ", ", ");
+    if cfg!(any(windows, target_os = "linux")) && crate::product::function_row::software_media(p) {
+        support.push_str(", Multimedia keys (with app)");
+    }
+    support
+}
+
 pub fn inventory() -> Result<String> {
     let mut out = String::new();
     for pid in crate::catalog::units::inventory()? {
         if let Some(p) = crate::catalog::PRODUCTS.get(&pid) {
             out.push_str(&format!(
-                "{} {} • {}\n",
+                "{} {} - {}\n",
                 p.connection_id(),
                 p.name,
-                p.support()
+                inventory_support(p)
             ));
         } else if let Some(id) = crate::catalog::components::reference(pid) {
             out.push_str(&format!(
-                "USB 1532:{pid:04X} Component only • Related catalog entry {} ({id:04X})\n",
+                "USB 1532:{pid:04X} Component only - Related catalog entry {} ({id:04X})\n",
                 crate::catalog::PRODUCTS[&id].name
             ));
         } else {
-            out.push_str(&format!("1532:{pid:04X} Unknown • Identification only\n"))
+            out.push_str(&format!("1532:{pid:04X} Unknown - Identification only\n"))
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -896,6 +1220,57 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_disappearing_bluetooth_interface_cannot_become_a_cached_usb_mouse() {
+        use hidapi::BusType::{Bluetooth, Unknown, Usb};
+        for pid in [0x00e9, 0x0a65] {
+            assert!(!native_hid_presence(pid, Unknown));
+        }
+        for product in crate::catalog::PRODUCTS.values() {
+            assert!(!native_hid_presence(product.pid, Bluetooth));
+            if product.bluetooth_address() {
+                assert!(!native_hid_presence(product.pid, Unknown));
+            }
+        }
+        for pid in [0x00e8, 0x00b7, 0x0f1b] {
+            assert!(native_hid_presence(pid, Unknown));
+            assert!(native_hid_presence(pid, Usb));
+        }
+    }
+    #[test]
+    fn a_busy_second_device_cannot_reuse_the_previous_button_transaction() {
+        let counter = AtomicU8::new(30);
+        let first = take_transaction(&counter);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=30 {
+                    assert_eq!(take_transaction(&counter), (first + n) % 31);
+                }
+            });
+        });
+        // The shared counter has made one complete turn between the two
+        // reads. The second read must still reject a delayed first reply.
+        let second = take_transaction(&counter);
+        assert_ne!(first, second);
+        assert!(second < 31);
+        assert_eq!(take_transaction(&counter), (second + 1) % 31);
+    }
+
+    #[test]
+    fn inventory_distinguishes_software_keys_from_device_settings() {
+        for p in crate::catalog::PRODUCTS.values() {
+            let description = inventory_support(p);
+            assert!(!description.contains(" · "));
+            assert_eq!(
+                description.contains("Multimedia keys (with app)"),
+                cfg!(any(windows, target_os = "linux"))
+                    && crate::product::function_row::software_media(p)
+            );
+        }
+        assert!(inventory_support(&crate::catalog::PRODUCTS[&0x02b7]).is_ascii());
+    }
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn unnumbered_feature_counts_never_shift_or_truncate_the_body() {
@@ -911,9 +1286,14 @@ mod tests {
         } else {
             assert!(unnumbered_reply(&wire, 92).is_err());
         }
+        for n in [27, 65] {
+            let error = unnumbered_reply(&wire, n).unwrap_err();
+            assert_eq!(error.downcast_ref::<ShortReply>().unwrap().0, n);
+        }
         wire[0] = 7;
-        for n in [91, 92] {
-            assert!(unnumbered_reply(&wire, n).is_err());
+        for n in [27, 65, 91, 92] {
+            let error = unnumbered_reply(&wire, n).unwrap_err();
+            assert!(!error.is::<ShortReply>());
         }
     }
 
@@ -958,7 +1338,7 @@ mod tests {
             [
                 Value::Dpi(1600, 1600),
                 Value::Polling(1000),
-                Value::Battery(80, false),
+                Value::Battery(80, crate::catalog::Charge::Known(false)),
                 Value::Sleep(300),
                 Value::Threshold(25),
                 Value::Brightness(10),
@@ -1074,11 +1454,33 @@ mod tests {
             .copied()
             .filter(|&pid| needs_usb_identity(pid))
             .collect();
-        assert_eq!(unresolved, [0x00fd, 0x02a8, 0x0904, 0x0a21, 0x0a65]);
+        assert_eq!(
+            unresolved,
+            [
+                0x0013, 0x0016, 0x0029, 0x00fd, 0x02a8, 0x0904, 0x0a21, 0x0a65
+            ]
+        );
         for pid in unresolved {
             let product = &crate::catalog::PRODUCTS[&pid];
             assert!(!product.has_hardware());
         }
+        for (pid, name) in [
+            (0x0013, "Razer Orochi"),
+            (0x0016, "Razer DeathAdder 3.5G"),
+            (0x0029, "Razer DeathAdder 3.5G Black"),
+        ] {
+            let product = &crate::catalog::PRODUCTS[&pid];
+            assert_eq!(product.model, pid);
+            assert!(product.can_assign() && product.controls.is_empty());
+            assert_eq!(
+                usb_identity(Some(name), Some(0x0102)),
+                format!(" · USB product {name} · bcdDevice 0102")
+            );
+        }
+        // Original Orochi Bluetooth and the later DeathAdder 3500 edition
+        // must never inherit the USB routes of similarly named models.
+        assert!(!needs_usb_identity(0x0014));
+        assert!(!needs_usb_identity(0x0054));
         assert_eq!(
             usb_identity(Some("Razer Sample Mini 65%"), Some(0x0102)),
             " · USB product Razer Sample Mini 65% · bcdDevice 0102"
@@ -1139,6 +1541,43 @@ mod tests {
         assert!(read(DOCK, raw, false).is_err());
     }
     #[test]
+    fn nested_tracking_preserves_the_last_transfer_and_distinguishes_failed_reads() {
+        struct Bus([u8; 90]);
+        impl Transport for Bus {
+            fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+                self.0 = *data;
+                self.0[0] = if data[7] >= 128 { 5 } else { data[8] };
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.0)
+            }
+        }
+
+        let mut l = Link {
+            pid: WIRED,
+            io: Box::new(Bus([0; 90])),
+        };
+        for status in [2, 3, 4, 5] {
+            let ((), outer) = observe_edit(|| {
+                let (result, inner, recover) = track_edit(l.pid, || {
+                    l.set(5, 4, 1, &[status])?;
+                    l.get(5, 4, 1, &[])
+                });
+                assert!(result.is_err());
+                assert_eq!(recover, matches!(status, 2 | 4));
+                assert_eq!(inner == EditWrite::Acknowledged, status == 2);
+                assert!(edit_write() == Some(inner));
+                let (failed, read, owns) = track_edit(l.pid, || l.get(5, 4, 1, &[]));
+                assert!(failed.is_err() && read == EditWrite::NotSent && !owns);
+                assert!(edit_write() == Some(inner));
+            });
+            assert!(outer != EditWrite::NotSent);
+            assert!(edit_write().is_none());
+        }
+    }
+
+    #[test]
     fn timeouts_never_repeat_a_set_or_turn_rejections_into_retries() {
         struct Rejected(u8, [u8; 90]);
         impl Transport for Rejected {
@@ -1173,6 +1612,7 @@ mod tests {
 
     #[test]
     fn reject_other_mice() {
+        let alone = |a: &[u8], id| paired(a, id) && peer(a, id).is_none();
         assert!(alone(&[1, 1, 0, 232], DONGLE));
         assert!(alone(&[2, 1, 0, 232, 0, 255, 255], DONGLE));
         assert!(alone(&[2, 0, 255, 255, 1, 0, 232], DONGLE));
@@ -1182,6 +1622,9 @@ mod tests {
         assert!(paired(&[2, 1, 0, 232, 0, 255, 255], DONGLE));
         assert!(paired(&[2, 1, 2, 0x5c, 1, 0, 232], DONGLE));
         assert!(paired(&[2, 1, 0, 232, 0, 2, 0x71], DONGLE));
+        for id in [0x7b, 0xf5] {
+            assert!(!paired(&[2, 1, 0, 232, 1, 2, id], DONGLE));
+        }
         assert!(!paired(&[2, 1, 0, 232, 1, 0, 0xa8], DONGLE));
         for input in [
             &[1, 1, 0, 168][..],
@@ -1198,5 +1641,79 @@ mod tests {
         let b = packet(31, 4, 133, 7, &[0]).unwrap();
         assert_eq!(b[88], 134);
         assert!(packet(31, 0, 0, 81, &[]).is_err());
+    }
+
+    #[test]
+    fn slower_ep0_polls_preserve_macro_and_receiver_budgets() {
+        let check = |pid, class, op, len, owner| {
+            let p = ReplyPacing::new(pid, class, op, len, owner, pid == 0x0060);
+            (p.delay(0), p.delay(1), p.polls)
+        };
+        assert_eq!(check(0x0060, 2, 0x8c, 10, false), (15, 15, 22));
+        assert_eq!(check(0x0060, 5, 4, 1, false), (80, 15, 22));
+        assert_eq!(check(0x0060, 6, 8, 1, false), (35, 35, 22));
+        assert_eq!(check(0x0067, 2, 0x8c, 10, false), (5, 5, 22));
+        assert_eq!(check(DOCK, 5, 4, 1, false), (50, 25, 10));
+        assert_eq!(check(DOCK, 15, 0x90, 1, true), (35, 6, 17));
+    }
+
+    #[test]
+    fn lancehead_te_retries_short_hid_reply_without_resending_writes() {
+        use std::{cell::Cell, rc::Rc};
+        struct Fragmented {
+            counts: Rc<Cell<(usize, usize)>>,
+            fragment: usize,
+            repeated: bool,
+            via_receiver: bool,
+            reply: [u8; 90],
+        }
+        impl Transport for Fragmented {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                self.via_receiver.then_some((DOCK, false))
+            }
+            fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+                let (sets, gets) = self.counts.get();
+                self.counts.set((sets + 1, gets));
+                self.reply = *data;
+                self.reply[0] = 2;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                let (sets, gets) = self.counts.get();
+                self.counts.set((sets, gets + 1));
+                if gets == 0 || self.repeated {
+                    bail!(ShortReply(self.fragment));
+                }
+                Ok(self.reply)
+            }
+        }
+        let check = |pid, op, fragment, repeated, via_receiver| {
+            let counts = Rc::new(Cell::new((0, 0)));
+            let mut link = Link {
+                pid,
+                io: Box::new(Fragmented {
+                    counts: counts.clone(),
+                    fragment,
+                    repeated,
+                    via_receiver,
+                    reply: [0; 90],
+                }),
+            };
+            let read = link.request(0, 5, op, 1, &[4]);
+            (read.is_ok(), counts.get())
+        };
+        // (success, (commands sent, reports read)). After a SET only
+        // poll for the acknowledgement, even if every reply is short.
+        for n in [27, 65] {
+            assert_eq!(check(0x0060, 0x84, n, false, false), (true, (2, 2)));
+            assert_eq!(check(0x0060, 0x03, n, false, false), (true, (1, 2)));
+            assert_eq!(check(0x0060, 0x84, n, true, false), (false, (4, 25)));
+            assert_eq!(check(0x0060, 0x03, n, true, false), (false, (1, 22)));
+            assert_eq!(check(0x0060, 0x84, n, false, true), (false, (1, 1)));
+            assert_eq!(check(0x0067, 0x84, n, false, false), (false, (1, 1)));
+        }
+        for n in [0, 1, 26, 64, 90] {
+            assert_eq!(check(0x0060, 0x03, n, false, false), (false, (1, 1)));
+        }
     }
 }

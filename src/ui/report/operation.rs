@@ -2,17 +2,27 @@
 //! evidence is used only for equality checks, never for formatting.
 use super::*;
 use crate::catalog::levels::Flow;
-use crate::catalog::{Control, Readings, onboard};
+use crate::catalog::{Control, Readings, Value, onboard};
 use crate::worker::{Delivery, profiles::Active};
 
 #[derive(PartialEq, Eq)]
-struct Scope {
+pub(super) struct Scope {
     unit: Unit,
+    source: games::Source,
     shared: bool,
     slot: Option<u8>,
     identity: Option<Slot>,
     profile: Option<String>,
     plate: Option<u8>,
+}
+
+impl Scope {
+    fn same_attachment(&self, other: &Self) -> bool {
+        self.unit == other.unit
+            && self.source == other.source
+            && self.shared == other.shared
+            && self.plate == other.plate
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -55,11 +65,14 @@ pub(in crate::ui) struct Completed {
     result: Outcome,
     status: Option<u8>,
     activation: Option<crate::catalog::buttons::live::Step>,
+    equalizer: Option<(crate::catalog::bands::order::Step, bool)>,
     read: Option<(usize, usize)>,
     verification: Option<&'static str>,
     // Local UI only. This identifier is never written into the shared text.
     pub(in crate::ui) save_revision: Option<u64>,
     failed_controls: Vec<Control>,
+    single_display: bool,
+    charge_read_only: bool,
     unavailable: Option<usize>,
     // Opening or switching can establish a new active slot. Only retain that
     // operation if this exact result also made it into the current editor.
@@ -101,6 +114,59 @@ impl Outcome {
 }
 
 impl App {
+    // A charging mouse can leave the awake editor list while its receiver
+    // still reports the exact same physical slots. Keep only this historical
+    // reading through that transition. Reports for active operations retain
+    // the stricter awake-device checks below.
+    fn dock_sleep_scope(
+        &self,
+        check: &unsynapsed_engine::lighting::SleepCheck,
+        previous_plate: Option<u8>,
+    ) -> Option<Scope> {
+        let key = self.snap.active_key()?;
+        // A scan during resume may have the same USB arrival but no
+        // directory yet. Only retain the worker's historical reading in
+        // that gap. Display still requires a fresh, awake child below.
+        let slots = self
+            .hardware
+            .receiver_slots
+            .get(&DOCK)
+            .or(check.pairing.as_ref())?;
+        if self.pid != DOCK || !check.matches(&key, slots) {
+            return None;
+        }
+        Some(Scope {
+            unit: self.report_unit(Device::Catalog(DOCK))?,
+            source: games::Source::capture(self, DOCK, DOCK),
+            shared: self.hardware.shared_dock,
+            slot: Some(key.id),
+            identity: Some(key),
+            profile: self.library.selected.get(&Target::Mouse).cloned(),
+            plate: self.hardware.plates.get(&DOCK).copied().or(previous_plate),
+        })
+    }
+
+    pub(in crate::ui) fn remember_dock_sleep(
+        &mut self,
+        sample: Option<(Unit, unsynapsed_engine::lighting::SleepCheck)>,
+    ) {
+        self.report.before_sleep = sample.and_then(|(unit, check)| {
+            let scope = self.dock_sleep_scope(&check, None)?;
+            (scope.unit == unit).then_some((scope, check))
+        });
+    }
+
+    pub(super) fn dock_sleep_report(&self) -> Option<unsynapsed_engine::lighting::SleepCheck> {
+        let (scope, check) = self.report.before_sleep.as_ref()?;
+        let device = Device::Mouse(DOCK);
+        (self.report_unit(device)? == scope.unit
+            && self.report_slot(device)? == check.slot
+            && self.hardware.receiver_slots.get(&DOCK)?.status(DONGLE)
+                == crate::pairing::Status::Awake
+            && self.dock_sleep_scope(check, scope.plate)? == *scope)
+            .then_some(*check)
+    }
+
     pub(in crate::ui) fn failed_report_control(&self, pid: u16) -> Option<Control> {
         let last = self.report.last.as_ref()?;
         let control = last.request.control?;
@@ -111,6 +177,19 @@ impl App {
             )
             && last.request.current(self))
         .then_some(control)
+    }
+    pub(in crate::ui) fn failed_edit_label(&self, pid: u16, control: Control) -> String {
+        if let Some(last) = self.current_report(Device::Catalog(pid))
+            && last.request.control == Some(control)
+            && matches!(last.result, Outcome::Reread)
+        {
+            let label = trf!("Unconfirmed {0} edit", tr(control.label()));
+            if matches!(last.equalizer, Some((_, true))) {
+                return trf!("{0}. Previous EQ table verified.", label);
+            }
+            return label;
+        }
+        tr("Change could not be verified. Read the device again").to_owned()
     }
 
     pub(in crate::ui) fn audio_report_button(&mut self, ui: &mut Ui, pid: u16, panel: Audio) {
@@ -176,8 +255,14 @@ impl App {
                 ),
             ),
         };
+        let model = match device {
+            Device::Mouse(_) => WIRED,
+            Device::Catalog(DOCK) if slot.is_some() => WIRED,
+            Device::Catalog(_) => PRODUCTS.get(&pid)?.model,
+        };
         Some(Scope {
             unit,
+            source: games::Source::capture(self, model, pid),
             shared: unit.pid == DOCK && self.hardware.shared_dock,
             slot,
             identity,
@@ -210,9 +295,7 @@ impl App {
             .is_some_and(|r| r.inspecting && r.device == device)
             && let Some(now) = self.report_scope(device)
             && let Some(request) = self.report.pending.as_mut()
-            && now.unit == request.scope.unit
-            && now.shared == request.scope.shared
-            && now.plate == request.scope.plate
+            && now.same_attachment(&request.scope)
         {
             request.scope = now;
         }
@@ -221,7 +304,21 @@ impl App {
     // A result cannot become current again just because a slot number or
     // a cached arrival reappears. An already-open preview remains frozen.
     pub(in crate::ui) fn recheck_device_context(&mut self) {
+        self.report.before_sleep =
+            self.report
+                .before_sleep
+                .take()
+                .and_then(|(mut saved, check)| {
+                    let current = self.dock_sleep_scope(&check, saved.plate)?;
+                    // A sleeping sensor can omit the plate. Keep the last known
+                    // plate only for this historical receipt, never for live work.
+                    saved.plate = saved.plate.or(current.plate);
+                    (saved == current).then_some((saved, check))
+                });
         self.recheck_saves();
+        self.recheck_catalog_inventory();
+        self.recheck_profile_readings();
+        self.recheck_macro_review();
         if self
             .report
             .pending
@@ -255,7 +352,7 @@ impl App {
             let Some(scope) = self.report_scope(request.device) else {
                 return;
             };
-            if scope.unit != request.scope.unit
+            if !scope.same_attachment(&request.scope)
                 || scope.slot != Some(slot)
                 || scope.identity != identity
             {
@@ -298,13 +395,17 @@ impl Request {
             Job::Upload(..) => (Mouse(app.pid), "store onboard macro"),
             Job::PrepareDelete(_) => (Mouse(app.pid), "review onboard macro removal"),
             Job::Delete(_) => (Mouse(app.pid), "remove onboard macro"),
-            Job::ReadSlots(pid) => (
+            Job::ReadSlots(pid) | Job::ReadMacroStorage(pid) => (
                 if matches!(*pid, WIRED | DONGLE | DOCK) {
                     Mouse(*pid)
                 } else {
                     Catalog(*pid)
                 },
-                "onboard profiles",
+                if matches!(job, Job::ReadMacroStorage(_)) {
+                    "read onboard macro storage"
+                } else {
+                    "onboard profiles"
+                },
             ),
             Job::ExportOnboard(pid, _) => (Mouse(*pid), "export onboard profile"),
             Job::Sensitivity(r) => (
@@ -324,6 +425,8 @@ impl Request {
             Job::DefaultAudio(r) => panel(r.pid, Audio::Default(r.flow), r.select.is_none()),
             Job::MicSource(r) => panel(r.pid, Audio::Source, r.select.is_none()),
             Job::SpeakerPreset(a) => (Catalog(a.target.pid), "speaker preset"),
+            Job::CameraDefaults(unit) => (Catalog(unit.pid), "camera defaults"),
+            Job::CameraView { action, .. } => (Catalog(action.unit().pid), "camera view"),
             Job::SampleRate(r, _) => panel(r.pid, Audio::Rate, r.edit.is_none()),
             Job::SystemAudio(r) => panel(r.pid, Audio::Channels(r.flow), r.edit.is_none()),
             Job::DockLight(_, edit) => (
@@ -336,7 +439,15 @@ impl Request {
             ),
             Job::Change(change) | Job::ManualRate(change, _) => {
                 control = Some(change.control);
-                (Catalog(change.pid), "change control")
+                let action = match change.next {
+                    crate::catalog::Value::StoreEq(cmd)
+                        if change.control == Control::PlaybackEq =>
+                    {
+                        cmd.label()
+                    }
+                    _ => "change control",
+                };
+                (Catalog(change.pid), action)
             }
             Job::Switch(s) => {
                 switching_to = Some(s.target.clone());
@@ -403,14 +514,35 @@ impl Request {
             Job::LiveButtons(request) => (Catalog(request.plan.pid), "activate assignments"),
             Job::ActivateButtons(request) => (Catalog(request.plan().pid), "activate assignments"),
             Job::Fans(r) => (Catalog(r.pid), "fan control"),
-            Job::Cooling(r) => (Catalog(r.pid), "cooling policy"),
+            Job::PadShortcut { .. } => (Catalog(crate::catalog::vent::PAD), "fan control"),
+            Job::Cooling(r) => {
+                use crate::catalog::system::cooling::session::Policy;
+                let action = if matches!(r.plan, Some((Policy::HyperBoost { .. }, _))) {
+                    "start HyperBoost"
+                } else {
+                    "cooling policy"
+                };
+                (Catalog(r.pid), action)
+            }
             Job::PowerLight(r) => (Catalog(r.pid), "power and lighting"),
+            Job::Indicators(crate::catalog::system::indicators::Command::Start {
+                device, ..
+            }) => (Catalog(device.pid), "laptop shortcuts"),
             Job::Polling(rule, _) | Job::ReviseRate(_, rule) => {
                 (Catalog(rule.pid), "smart polling")
             }
             Job::StopRate(pid, _) => (Catalog(*pid), "stop smart polling"),
             Job::CalibrateKeys(r) => (Catalog(r.pid), "calibrate keys"),
             Job::Actuation(r) => (Catalog(r.pid), "key actuation"),
+            Job::ReturnXbox(r) => (Catalog(r.unit().pid), "controller mode"),
+            Job::ControllerLed(r) => (
+                Catalog(r.unit().pid),
+                if r.writing() {
+                    "change lighting"
+                } else {
+                    "read lighting"
+                },
+            ),
             Job::Controller(pid, _) => (Catalog(*pid), "controller calibration"),
             Job::SampleSurface(r) => (Catalog(r.pid), "surface calibration"),
             Job::Screen(r) => (Catalog(r.before.pid), "display settings"),
@@ -422,9 +554,12 @@ impl Request {
                     "read display"
                 },
             ),
+            Job::ControllerPulse(r) => (Catalog(r.unit().pid), "haptics"),
             Job::Freyja(r) => (Catalog(r.pid), "haptics"),
             Job::Switchblade(unit, _) => (Catalog(unit.pid), "update Switchblade"),
             Job::Panel(pid) => (Catalog(*pid), "read lighting"),
+            Job::ReviewHeadsetLighting(unit, _) => (Catalog(unit.pid), "review lighting"),
+            Job::TestHeadsetColors(review) => (Catalog(review.unit().pid), "change lighting"),
             Job::LightingRule(r) => (Catalog(r.pid), "lighting rule"),
             Job::SelectMap(pid, ..) => (Catalog(*pid), "select keymap"),
             #[cfg(windows)]
@@ -436,7 +571,7 @@ impl Request {
                 }
                 (Catalog(plan.pid), "change lighting")
             }
-            Job::Backlight(plan) => (Catalog(plan.pid), "change backlight"),
+            Job::Backlight(plan, _) => (Catalog(plan.pid), "change backlight"),
             _ => return None,
         };
         if let Device::Mouse(id) = device
@@ -469,17 +604,13 @@ impl Request {
             {
                 return None;
             }
-            Job::Edit(pid, target, ..) => {
-                use crate::device::EditTarget;
+            Job::Edit(pid, target, ..)
                 if !app.online
                     || *pid != app.pid
-                    || target.slot() != app.snap.slot
-                    || matches!(target, EditTarget::Overlay(key) | EditTarget::Stored(key)
-                        if app.snap.active_key().as_ref() != Some(key))
-                    || device == Catalog(DOCK) && *pid != DOCK
-                {
-                    return None;
-                }
+                    || !target.matches_snapshot(&app.snap)
+                    || device == Catalog(DOCK) && *pid != DOCK =>
+            {
+                return None;
             }
             Job::Switch(s)
                 if s.from.as_ref().is_some_and(|from| {
@@ -529,9 +660,12 @@ impl Completed {
             status: event.status.and_then(|status| status.code_for(pid)),
             read: None,
             activation: None,
+            equalizer: None,
             verification: None,
             save_revision: None,
             failed_controls: Vec::new(),
+            single_display: false,
+            charge_read_only: false,
             unavailable: None,
             selected: None,
         };
@@ -615,6 +749,7 @@ impl Completed {
                 completed.export(warnings);
             }
             Reply::Slots(id, result) if *id == pid => completed.check(result),
+            Reply::MacroStorage(id, result) if *id == pid => completed.check(result),
             Reply::Memory(id, result) if *id == pid => completed.check(result),
             Reply::Dock(Ok(slots)) if slots.receiver == pid && !slots.known() => {
                 completed.result = Outcome::Unavailable;
@@ -651,6 +786,8 @@ impl Completed {
             Reply::DefaultAudio(r, result) if r.pid == pid => completed.check(result),
             Reply::MicSource(id, result) if *id == pid => completed.check(result),
             Reply::SpeakerPreset(id, result) if *id == pid => completed.check(result),
+            Reply::CameraDefaults(unit, result) if unit.pid == pid => completed.check(result),
+            Reply::CameraView(unit, result) if unit.pid == pid => completed.check(result),
             Reply::SampleRate(id, _, result) if *id == pid => completed.check(result),
             Reply::SystemAudio(id, _, result) if *id == pid => completed.check(result),
             Reply::MapStatus(id, _, _) if *id == pid => {}
@@ -676,21 +813,48 @@ impl Completed {
             Reply::Controller(id, result) if *id == pid => completed.check(result),
             Reply::Surface(id, result) if *id == pid => completed.check(result),
             Reply::ScreenStatus(id, result) if *id == pid => completed.check(result),
+            Reply::Indicators(result) if !matches!(result,Ok(Some(s)) if s.device.pid!=pid) => {
+                completed.check(result)
+            }
             Reply::Oled(id, _, result) if *id == pid => completed.check(result),
             Reply::Freyja(result) => completed.check(result),
             Reply::Switchblade(unit, result) if *unit == completed.request.scope.unit => {
                 completed.check(result)
             }
             Reply::Panel(id, result) if *id == pid => completed.check(result),
+            Reply::HeadsetLighting(id, result) if *id == pid => completed.check(result),
+            Reply::HeadsetTest(id, result) if *id == pid => completed.check(result),
             Reply::LightingRule(id, result) if *id == pid => completed.check(result),
             #[cfg(windows)]
             Reply::LightingOwner(id, result) if *id == pid => completed.check(result),
             Reply::StaticColorReview(id, result) if *id == pid => completed.check(result),
             Reply::Backlight(id, result) if *id == pid => completed.check(result),
+            Reply::ControllerLed(unit, _, result) if unit.pid == pid => completed.check(result),
+            Reply::ControllerPulse(tag, result) if tag.unit().pid == pid => {
+                if result.is_ok() {
+                    completed.result = Outcome::Requested;
+                } else {
+                    completed.check(result);
+                }
+            }
+            Reply::XboxReturn(unit, result) if unit.pid == pid => {
+                if result.is_ok() {
+                    completed.result = Outcome::Requested;
+                } else {
+                    completed.check(result);
+                }
+            }
             Reply::UsbMode(id, _) if *id == pid => completed.result = Outcome::Requested,
             Reply::Tracking(_) | Reply::OnboardReview(_) | Reply::OnboardStored(_) => {}
             Reply::Activated(request, snap, _) if request.pid == pid => completed.snapshot(snap),
             _ => return None,
+        }
+        if let Some(crate::catalog::WriteEvidence::Equalizer { step, recovered }) = event.write
+            && completed.request.control == Some(Control::PlaybackEq)
+            && crate::catalog::bands::order::supports(pid)
+            && matches!(completed.result, Outcome::Reread | Outcome::Failed)
+        {
+            completed.equalizer = Some((step, recovered));
         }
         if completed.switch_failed() {
             // An acknowledged SET could have released a lighting effect
@@ -757,6 +921,27 @@ impl Completed {
     }
 
     fn readings(&mut self, rows: &Readings) {
+        use crate::catalog::system::{Field, panel};
+        let pid = self.request.device.product();
+        if let Some(p) = PRODUCTS.get(&pid) {
+            for (c, value) in rows {
+                if !p.controls.contains(c) {
+                    continue;
+                }
+                match (c, value) {
+                    (
+                        Control::Laptop(panel::Field::Resolution),
+                        Ok(Value::Laptop(panel::Setting::SingleResolution)),
+                    ) => self.single_display = true,
+                    (Control::System(Field::Charge), Ok(Value::Optimizer(limit)))
+                        if limit.missing_override(pid) =>
+                    {
+                        self.charge_read_only = true
+                    }
+                    _ => {}
+                }
+            }
+        }
         let read = rows.iter().filter(|(_, result)| result.is_ok()).count();
         self.read = Some((read, rows.len()));
         // Multiple independent failures can be hidden behind one partial
@@ -766,7 +951,7 @@ impl Completed {
             .filter_map(|(c, value)| value.is_err().then_some(*c))
             .take(4)
             .collect();
-        if read < rows.len() {
+        if read < rows.len() || self.charge_read_only {
             self.result = if read == 0 {
                 Outcome::Unavailable
             } else {
@@ -825,12 +1010,39 @@ impl Completed {
                 lines.push(format!("Also unavailable = {}", others.join(", ")));
             }
         }
+        if self.single_display {
+            lines.push("Native display = single mode".into());
+        }
+        if self.charge_read_only {
+            lines.push("Charge limit = read only, one-time override unavailable".into());
+        }
         lines.push(format!("Result = {}", self.result.label()));
         if let Some(verification) = self.verification {
             lines.push(format!("Write = {verification}"));
         }
         if let Some(step) = self.activation {
             lines.push(format!("Activation step = {step}"));
+        }
+        if let Some((step, recovered)) = self.equalizer {
+            use crate::catalog::bands::order::Step;
+            let operation = match step {
+                Step::Begin => "begin update",
+                Step::Curve => "write curve",
+                Step::Order => "write preset",
+                Step::Commit => "finish update",
+                Step::Footsteps => "update footstep bands",
+                Step::Verify => "verify presets",
+                Step::Processing => "enable processing",
+            };
+            lines.push(format!("EQ step = {operation}"));
+            lines.push(
+                if recovered {
+                    "Previous EQ table = verified"
+                } else {
+                    "Previous EQ table = unconfirmed"
+                }
+                .into(),
+            );
         }
         lines.push(format!("Device status = {}", number(self.status)));
         if let Some((read, total)) = self.read {

@@ -120,9 +120,7 @@ impl Edit {
             anyhow::anyhow!("Refresh the mouse to identify the active onboard profile.")
         })?;
         anyhow::ensure!(
-            target.slot() != 0
-                && target.slot() == snap.slot
-                && !matches!(target, EditTarget::Stored(key) | EditTarget::Overlay(key) if snap.active_key().as_ref() != Some(key)),
+            target.matches_snapshot(snap),
             "Refresh the device before changing this setting."
         );
         let mut p = snap.editor(self.after.target);
@@ -352,6 +350,21 @@ impl Edit {
 }
 
 impl ProfileEdits {
+    /// Show only the fields that the queued save would merge. The editor
+    /// may display other device values over an older named profile.
+    pub(super) fn pending_copy(&self, saved: &Profile) -> Option<Profile> {
+        let mut preview = None;
+        for edit in self
+            .0
+            .iter()
+            .filter(|e| e.after.target == saved.target && e.after.name == saved.name)
+        {
+            edit.merge(preview.get_or_insert_with(|| saved.clone()), None)
+                .ok()?;
+        }
+        preview
+    }
+
     fn stage(&mut self, edit: &Edit, name: &str) {
         let (a, b) = (&edit.before, &edit.after);
         let local_dpi = edit.area == Section::Sensor
@@ -451,7 +464,7 @@ impl App {
             return;
         };
         let hz = self.p.rates(self.pid)[0];
-        if !self.hardware.mouse_rates(self.pid).contains(&hz)
+        if !self.mouse_rates().contains(&hz)
             || self.snap.stored_hz.is_none()
             || (self.snap.hz == Some(hz)
                 && self.snap.stored_hz == Some(hz)
@@ -475,19 +488,22 @@ impl App {
         ));
     }
 
-    // On mouse edits belong to the active hardware profile, including slots
-    // created on another computer. A separate local draft has no such link.
+    // A selected, unlinked draft uses live controls but its sensor and
+    // lighting edits still depend on the precise active mouse bank.
     fn edit_target(&self, target: Target) -> Option<EditTarget> {
-        if target == Target::Mouse && self.live_mouse() {
-            return self.snap.active_key().map(EditTarget::Overlay);
+        match target {
+            Target::Dock => return Some(EditTarget::Dock(self.snap.slot)),
+            Target::V2 => return None,
+            Target::Mouse => {}
         }
-        if target == Target::Mouse
-            && (self.editing_profile(target).is_none() || self.linked_mouse())
-        {
-            self.snap.active_key().map(EditTarget::Stored)
+        let key = self.snap.active_key()?;
+        Some(if self.live_mouse() {
+            EditTarget::Overlay(key)
+        } else if self.editing_profile(target).is_none() || self.linked_mouse() {
+            EditTarget::Stored(key)
         } else {
-            Some(EditTarget::Live(self.snap.slot))
-        }
+            EditTarget::Live(key)
+        })
     }
 
     pub(super) fn current_assignment(&self, request: &Assignment) -> bool {
@@ -522,7 +538,7 @@ impl App {
         if before.target != after.target || before.name != after.name || before == *after {
             return;
         }
-        let edit = Edit {
+        let mut edit = Edit {
             pid: self.pid,
             target: self.edit_target(before.target),
             area,
@@ -532,6 +548,30 @@ impl App {
         };
         if let Some(name) = self.editing_profile(edit.after.target).map(str::to_owned) {
             self.profile_edits.stage(&edit, &name);
+        }
+        // A brightness gesture on a zone missing from the draft can be
+        // based on the verified device read instead. Capture that baseline
+        // now, not when the queued write eventually runs. This keeps later
+        // readback of unrelated colors/effects from being overwritten.
+        // Leave local profile saving and explicit effect replacements intact.
+        if area == Section::Lights
+            && self.online
+            && edit.after.target == Target::Mouse
+            && !self.mouse_preview()
+        {
+            for (&id, light) in &edit.after.lights {
+                if let Some(old) = self.snap.profile.lights.get(&id)
+                    && !edit.before.lights.contains_key(&id)
+                    && (light.level != old.level || light.disabled != old.disabled)
+                    && (Light {
+                        level: old.level,
+                        disabled: old.disabled,
+                        ..*light
+                    }) == *old
+                {
+                    edit.before.lights.insert(id, *old);
+                }
+            }
         }
         if self.online && edit.after.target == Target::Mouse && self.live_mouse() {
             let receiver = route(self.pid)
@@ -1231,6 +1271,41 @@ mod tests {
         let (_, _, fields) = take_edit(&mut a);
         assert_eq!(fields.zones, 1 << 4);
         assert!(fields.idle && !fields.display);
+    }
+
+    #[test]
+    fn missing_dedicated_zone_brightness_keeps_later_verified_effect() {
+        let mut a = connected(&Context::default());
+        let shown = Light {
+            level: 12,
+            effect: 1,
+            rgb: [0, 255, 0],
+            ..Default::default()
+        };
+        a.snap.profile.lights = [(1, shown), (4, shown)].into();
+        a.snap.stored_lights = a.snap.profile.lights.clone();
+        a.show_device_settings();
+        a.p.lights.remove(&4);
+        let before = a.p.clone();
+        a.p.lights.insert(4, Light { level: 35, ..shown });
+        a.queue_edit(Section::Lights, before);
+
+        let refreshed = Light {
+            rgb: [255, 0, 0],
+            ..shown
+        };
+        a.snap.profile.lights.insert(4, refreshed);
+        a.snap.stored_lights.insert(4, refreshed);
+        let (_, p, fields) = take_edit(&mut a);
+        assert_eq!(fields.zones, 1 << 4);
+        assert_eq!(
+            p.lights[&4],
+            Light {
+                level: 35,
+                ..refreshed
+            }
+        );
+        assert_eq!(p.lights[&1], shown);
     }
 
     #[test]

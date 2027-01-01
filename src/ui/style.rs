@@ -6,8 +6,9 @@ mod chart;
 mod fields;
 pub(super) use chart::frequency_chart;
 pub(super) use fields::{
-    amount, check_option, field_switch, header_switch, labeled_level, leading_header_switch,
-    radio_choice, radio_value, wheel_amount,
+    amount, check_mark, check_option, field_switch, header_switch, labeled_level,
+    leading_header_switch, numeric_drag, numeric_input, numeric_slider, radio_choice, radio_value,
+    scaled_amount, wheel_amount,
 };
 
 const WORKSPACE_WIDTH: f32 = 1280.;
@@ -42,7 +43,7 @@ pub(super) fn scroll_page(ui: &mut Ui, id: impl AsIdSalt, contents: impl FnOnce(
     scroll_page_mode(ui, id, false, contents);
 }
 
-// Chroma Studio is a workspace, not a fixed-width settings form.
+// The dashboard grid and Chroma Studio use the available window width.
 pub(super) fn scroll_page_mode(
     ui: &mut Ui,
     id: impl AsIdSalt,
@@ -218,16 +219,27 @@ pub(super) fn card_column_width(full: f32, pair: bool) -> f32 {
 }
 
 pub(super) fn centered_card_grid(ui: &mut Ui, width: f32, show: impl FnOnce(&mut Ui)) {
-    let indent = ((ui.available_width() - width) / 2.).max(0.);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        ui.add_space(indent);
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.x = 10.;
-            show(ui);
-        });
-    });
+    let available = ui.available_width().max(1.);
+    let width = width.clamp(1., available);
+    let indent = (available - width) / 2.;
+    // Allocate the full row explicitly. Within a scroll scope or nested
+    // horizontal layout, an implicit-width child can collapse to its content
+    // and leave a single card pinned to the page's left edge.
+    ui.allocate_ui_with_layout(
+        vec2(available, 0.),
+        Layout::left_to_right(Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            if indent > 0. {
+                ui.allocate_space(vec2(indent, 0.));
+            }
+            ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.x = 10.;
+                show(ui);
+            });
+        },
+    );
 }
 
 pub(super) fn shared_card_columns(
@@ -576,11 +588,23 @@ pub(super) fn software_heading(ui: &mut Ui, title: &str) {
     });
     ui.add_space(CARD_HEADER_GAP);
 }
+pub(super) fn heading_with_action<R>(
+    ui: &mut Ui,
+    title: &str,
+    action: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let row = header_row(ui, |ui| {
+        ui.label(RichText::new(uppercase(title)).size(15.).color(GREEN));
+        action(ui)
+    });
+    ui.add_space(CARD_HEADER_GAP);
+    row.inner
+}
+
 /// Offer the detailed setup guide without contacting GitHub during rendering.
 /// The caller opens the link through the checked launcher on an explicit click.
 pub(super) fn setup_heading(ui: &mut Ui, title: &str, guide: &str) -> Option<String> {
-    let link = header_row(ui, |ui| {
-        ui.label(RichText::new(uppercase(title)).size(15.).color(GREEN));
+    heading_with_action(ui, title, |ui| {
         let repo = crate::update::repository_url()?;
         let mut link = None;
         trailing_card_actions(ui, |ui| {
@@ -596,9 +620,7 @@ pub(super) fn setup_heading(ui: &mut Ui, title: &str, guide: &str) -> Option<Str
             }
         });
         link
-    });
-    ui.add_space(CARD_HEADER_GAP);
-    link.inner
+    })
 }
 pub(super) fn product_heading(ui: &mut Ui, name: &str) {
     draw_heading(ui, name.to_uppercase());
@@ -915,25 +937,6 @@ pub(super) fn paint_card_icon(ui: &Ui, at: Pos2, hovered: bool, help: bool) {
         }
     }
 }
-pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
-    panel_at_offset(ui, r, title, tip, 40.)
-}
-pub(super) fn panel_at_switch(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
-    panel_at_offset(ui, r, title, tip, 40. + 32. + HEADER_SWITCH_GAP)
-}
-fn panel_at_offset(ui: &mut Ui, r: Rect, title: &str, tip: &str, x: f32) -> Rect {
-    ui.painter().rect_filled(r, 5, PANEL);
-    let bounds = text(
-        ui,
-        r.min + vec2(x, 42.),
-        Align2::LEFT_CENTER,
-        title,
-        15.,
-        GREEN,
-    );
-    help(ui, r.right_top() + vec2(-17., 42.), tip);
-    bounds
-}
 pub(super) fn toggle(ui: &mut Ui, at: Pos2, id: &str, value: &mut bool) {
     let r = Rect::from_min_size(at, vec2(32., 18.));
     let res = hit(ui, r, id);
@@ -982,6 +985,127 @@ pub(super) fn check(ui: &mut Ui, at: Pos2, t: &str, v: &mut bool) {
     }
     label_at(ui, at, 30., 10., t);
 }
+/// Common Brightness card body. The caller owns the value, enable flag and
+/// any device-specific policy for restoring an empty brightness.
+pub(super) fn brightness_fields(
+    ui: &mut Ui,
+    enabled: &mut bool,
+    value: &mut i32,
+    restore_zero: Option<i32>,
+) -> (bool, bool) {
+    let toggled = header_row(ui, |ui| {
+        leading_header_switch(ui, enabled, tr("BRIGHTNESS")).changed()
+    })
+    .inner;
+    let changed = brightness_level_fields(ui, *enabled, value, toggled, restore_zero);
+    (toggled, changed)
+}
+
+/// A native editor reserves its title earlier so profile actions and help
+/// remain in the same header. It still uses the very same level body.
+pub(super) fn brightness_level_fields(
+    ui: &mut Ui,
+    enabled: bool,
+    value: &mut i32,
+    toggled: bool,
+    restore_zero: Option<i32>,
+) -> bool {
+    ui.add_space(6.);
+    if toggled
+        && enabled
+        && *value == 0
+        && let Some(default) = restore_zero
+    {
+        *value = default;
+    }
+    amount(ui, "quick-brightness", value, 0..=100, 1, "%", enabled)
+}
+
+pub(super) fn lighting_effect_mode(ui: &mut Ui, mode: usize) -> Option<usize> {
+    let next = option_strip(ui, &[tr("Quick Effects"), tr("Advanced Effects")], mode);
+    ui.add_space(8.);
+    next
+}
+
+pub(super) fn dimming_header(
+    ui: &mut Ui,
+    on: &mut bool,
+    disclosure: Option<FeatureDisclosure>,
+    enabled: bool,
+) -> bool {
+    header_row(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 7.;
+        let changed = ui
+            .add_enabled_ui(enabled, |ui| {
+                leading_header_switch(ui, on, tr("SMART DIMMING")).changed()
+            })
+            .inner;
+        if let Some(disclosure) = disclosure {
+            disclosure.show_inline(ui);
+        }
+        changed
+    })
+    .inner
+}
+
+pub(super) fn dimming_amount(ui: &mut Ui, selected: usize) -> Option<usize> {
+    option_strip(ui, &["0%", "25%", "50%"], selected)
+}
+
+/// Both the native control and the dedicated profile use the same toggle
+/// and percentage selector. The caller supplies the actual availability and
+/// explanatory text; selecting a level never writes directly to a device.
+pub(super) fn dimming_fields(
+    ui: &mut Ui,
+    on: &mut bool,
+    selected: &mut usize,
+    disclosure: Option<FeatureDisclosure>,
+    enabled: bool,
+    description: impl FnOnce(&mut Ui),
+) {
+    dimming_header(ui, on, disclosure, enabled);
+    description(ui);
+    ui.add_enabled_ui(enabled && *on, |ui| {
+        if let Some(i) = dimming_amount(ui, *selected) {
+            *selected = i;
+        }
+    });
+}
+
+pub(super) fn polling_switch_header(
+    ui: &mut Ui,
+    requested: &mut bool,
+    enabled: bool,
+    disclosure: FeatureDisclosure,
+) {
+    polling_rule_header(
+        ui,
+        requested,
+        enabled,
+        disclosure,
+        tr("SMART POLLING RATE SWITCHER"),
+        tr("Select different desktop and full-screen rates to start or stop switching."),
+    );
+}
+
+/// Shared software polling header; the caller retains its own rule and
+/// eligibility checks rather than borrowing another device's polling logic.
+pub(super) fn polling_rule_header(
+    ui: &mut Ui,
+    requested: &mut bool,
+    enabled: bool,
+    disclosure: FeatureDisclosure,
+    title: &str,
+    tip: &str,
+) {
+    header_row(ui, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            leading_header_switch(ui, requested, title).on_hover_text(tip);
+        });
+        disclosure.show_inline(ui);
+    });
+}
+
 /// Flow-layout version of the device page's fixed-position segment group.
 pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
     let index = option_strip_click(ui, names, selected);
@@ -1018,6 +1142,27 @@ pub(super) fn numeric_strip_click(
         }
     }
     clicked
+}
+
+/// Shared value-based selector for catalog controls and family-specific cards.
+/// Keep an unrecognized readback unselected until the user chooses a known value.
+pub(super) fn preset_choices<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    choices: &[T],
+    label: impl Fn(T) -> String,
+) {
+    let labels: Vec<_> = choices.iter().copied().map(label).collect();
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
+    let selected = choices.iter().position(|v| *v == *value);
+    let next = if choices.len() <= 8 {
+        numeric_strip_click(ui, &names, selected)
+    } else {
+        option_strip(ui, &names, selected.unwrap_or(usize::MAX))
+    };
+    if let Some(index) = next {
+        *value = choices[index];
+    }
 }
 
 pub(super) fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
@@ -1133,7 +1278,8 @@ pub(super) fn segment_click(
         .show_ui(&mut sub, |ui| {
             for (i, name) in names.iter().enumerate() {
                 ui.add_enabled_ui(enabled(i), |ui| {
-                    if ui.selectable_value(value, i, *name).clicked() {
+                    if uninterrupted_click(&ui.selectable_label(*value == i, *name)) {
+                        *value = i;
                         clicked = Some(i);
                     }
                 });
@@ -1151,7 +1297,7 @@ pub(super) fn segment_click(
                 WidgetInfo::selected(WidgetType::SelectableLabel, true, *value == i, *s)
             });
         }
-        if res.as_ref().is_some_and(Response::clicked) {
+        if res.as_ref().is_some_and(uninterrupted_click) {
             *value = i;
             clicked = Some(i);
         }
@@ -1186,6 +1332,273 @@ pub(super) fn segment_click(
     }
     clicked
 }
+
+/// Remember the press even on frames without a click. Keyboard and
+/// accessibility activations do not have a physical pointer press.
+pub(super) fn uninterrupted_click(response: &Response) -> bool {
+    let primary = primary_pointer(response);
+    if response.clicked_by(PointerButton::Primary) {
+        primary
+    } else {
+        response.clicked() && !response.ctx.input(edit_cancelled)
+    }
+}
+
+const BACK_TAB_EDIT: &str = "back-tab-edit";
+
+// egui moves focus backwards one pass after Shift+Tab. Only count that
+// delayed parse in editors containing the field that received the key.
+pub(super) fn track_back_tab(ui: &Ui, response: &Response, changed: bool) {
+    let focused = response.has_focus();
+    if (!focused && !changed) || !response.enabled() || ui.input(edit_cancelled) {
+        return;
+    }
+    let key = response.id.with("back-tab");
+    let pass = ui.ctx().cumulative_pass_nr();
+    if focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
+                if modifiers.shift_only())
+            })
+        })
+    {
+        ui.data_mut(|d| d.insert_temp(key, pass + 1));
+    } else if changed
+        && response.lost_focus()
+        && ui.data_mut(|d| d.remove_temp::<u64>(key)) == Some(pass)
+    {
+        ui.data_mut(|d| {
+            for scope in ui.stack().iter() {
+                d.insert_temp(scope.id.with(BACK_TAB_EDIT), pass);
+            }
+        });
+    }
+}
+
+/// Native number fields consume arrow steps. Release-based editors also
+/// need to see those steps and explicit edits from assistive technology.
+pub(super) fn non_pointer_edit(ui: &Ui) -> bool {
+    use accesskit::Action;
+    let event = ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key { pressed: true, .. }
+                    | Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Cut
+                    | Event::Ime(ImeEvent::Commit(_))
+                    | Event::AccessKitActionRequest(accesskit::ActionRequest {
+                        action: Action::Click
+                            | Action::Increment
+                            | Action::Decrement
+                            | Action::SetValue,
+                        ..
+                    })
+            )
+        })
+    });
+    // Only the focused native field's Up/Down steps can be consumed
+    // before completion. Other consumed shortcuts belong to their owner.
+    event
+        || ui.data(|d| d.get_temp::<u64>(ui.unique_id().with(BACK_TAB_EDIT)))
+            == Some(ui.ctx().cumulative_pass_nr())
+        || (ui.input(|input| {
+            input.raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key {
+                        key: Key::ArrowUp | Key::ArrowDown,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        }) && ui.ctx().text_edit_focused())
+}
+
+fn cancelled_touch(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Touch {
+            phase: TouchPhase::Cancel,
+            ..
+        }
+    )
+}
+
+/// A focused editor can consume Escape before another widget sees it.
+/// Use the original events, including a cancellation on the release frame.
+pub(super) fn edit_cancelled(input: &InputState) -> bool {
+    let p = &input.pointer;
+    // A second button interrupts a primary gesture even when its press
+    // and release arrive together. A standalone secondary click is valid.
+    let mixed = (p.primary_down() || p.primary_released())
+        && [
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Extra1,
+            PointerButton::Extra2,
+        ]
+        .into_iter()
+        .any(|button| {
+            p.button_down(button) || p.button_pressed(button) || p.button_released(button)
+        });
+    !input.focused
+        || mixed
+        || input.raw.events.iter().any(|event| {
+            cancelled_touch(event)
+                || matches!(
+                    event,
+                    Event::WindowFocused(false)
+                        | Event::Key {
+                            key: Key::Escape,
+                            pressed: true,
+                            ..
+                        }
+                )
+        })
+}
+
+/// A drop target can precede its source in the layout. Verify the source's
+/// uninterrupted gesture even when egui retained a payload across a gap.
+pub(super) fn primary_drop(ui: &Ui) -> bool {
+    ui.is_enabled()
+        && ui.input(|i| i.pointer.primary_released())
+        && ui
+            .ctx()
+            .drag_stopped_id()
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|source| primary_pointer(&source))
+}
+
+pub(super) fn primary_release(i: &InputState) -> Option<Pos2> {
+    button_position(i, PointerButton::Primary, false)
+}
+
+fn button_position(i: &InputState, which: PointerButton, down: bool) -> Option<Pos2> {
+    i.raw.events.iter().find_map(|e| match e {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            ..
+        } if *button == which && *pressed == down => Some(*pos),
+        _ => None,
+    })
+}
+
+fn widget_position(response: &Response, at: Pos2) -> Pos2 {
+    response
+        .ctx
+        .layer_transform_from_global(response.layer_id)
+        .map_or(at, |t| t * at)
+}
+
+/// Resolve the handle at the start of this press, even when another move
+/// or the release arrives with it. Call only after checking primary_pointer.
+pub(super) fn edit_press(response: &Response) -> Option<Pos2> {
+    response
+        .ctx
+        .input(|i| button_position(i, PointerButton::Primary, true))
+        .map(|at| widget_position(response, at))
+}
+
+/// egui's interaction position can include hover motion after the release.
+/// For a completed edit, use the release itself in the widget's coordinates.
+pub(super) fn edit_position(response: &Response) -> Option<Pos2> {
+    let at = response.interact_pointer_pos()?;
+    let released = if response.clicked_by(PointerButton::Secondary) {
+        response
+            .ctx
+            .input(|i| button_position(i, PointerButton::Secondary, false))
+    } else if response.drag_stopped() || response.clicked_by(PointerButton::Primary) {
+        response.ctx.input(primary_release)
+    } else {
+        None
+    };
+    Some(released.map_or(at, |pos| widget_position(response, pos)))
+}
+
+/// Keep tracking from press through release, even on click-and-drag controls
+/// that only start a drag once the pointer has moved.
+pub(super) fn primary_drag_position(response: &Response) -> Option<Pos2> {
+    if primary_pointer(response) && (response.dragged() || response.drag_stopped()) {
+        edit_position(response)
+    } else {
+        None
+    }
+}
+
+/// egui can keep drag capture while a widget is gone or disabled. A new
+/// button press can also arrive during a different button's drag. Check the
+/// first primary press and every frame of the same enabled control.
+pub(super) fn primary_pointer(response: &Response) -> bool {
+    primary_pointer_for(response, response.id)
+}
+
+fn tracking_primary(ctx: &Context, id: Id) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| {
+        data.get_temp::<u64>(id.with("primary-pointer"))
+            .is_some_and(|last| last + 1 >= frame)
+    })
+}
+
+fn primary_pointer_for(response: &Response, id: Id) -> bool {
+    // A hidden control can miss touch cancellation and still report a
+    // drag when a new press lands elsewhere. Keep same-frame taps valid.
+    let pressed_here =
+        response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary);
+    if !pressed_here && !response.dragged() && !response.drag_stopped() {
+        return false;
+    }
+    let key = id.with("primary-pointer");
+    let Some(started) = response.ctx.input(|i| {
+        let p = &i.pointer;
+        // egui also reports drag_stopped when it cancels a captured drag.
+        (response.enabled()
+            && !edit_cancelled(i)
+            && (!p.primary_pressed() || pressed_here)
+            && (p.primary_released() || (p.primary_down() && !response.drag_stopped())))
+        .then(|| p.primary_pressed())
+    }) else {
+        // egui-winit sends no emulated button release on touch cancellation.
+        // Drop its capture before the next touch can revive this drag.
+        if response.dragged()
+            && response
+                .ctx
+                .input(|i| i.raw.events.iter().any(cancelled_touch))
+        {
+            response.ctx.stop_dragging();
+            DragAndDrop::clear_payload(&response.ctx);
+        }
+        // A second layout pass in this frame has no copy of the event.
+        response.ctx.data_mut(|data| data.remove::<u64>(key));
+        return false;
+    };
+    if started {
+        // egui hit-tests at the last pointer position of the frame. A
+        // later move can place an unrelated tap over this widget. Match
+        // its clipped hit area only at press, so drags can finish outside.
+        let radius = response.ctx.global_style().interaction.interact_radius;
+        let rect = response.interact_rect;
+        if rect.is_negative()
+            || !edit_press(response)
+                .is_some_and(|at| rect.distance_sq_to_pos(at) <= radius * radius)
+        {
+            response.ctx.data_mut(|data| data.remove::<u64>(key));
+            return false;
+        }
+    } else if !tracking_primary(&response.ctx, id) {
+        return false;
+    }
+    let frame = response.ctx.cumulative_frame_nr();
+    response.ctx.data_mut(|data| data.insert_temp(key, frame));
+    true
+}
+
 pub(super) fn rail(
     ui: &mut Ui,
     r: Rect,
@@ -1206,11 +1619,8 @@ pub(super) fn rail(
     let left = r.left() + 8.;
     let w = (r.width() - 16.).max(1.);
     let changed = if active
-        && res.enabled()
-        && (res.clicked_by(PointerButton::Primary)
-            || res.dragged()
-            || res.is_pointer_button_down_on())
-        && let Some(pos) = res.interact_pointer_pos()
+        && primary_pointer(&res)
+        && let Some(pos) = edit_position(&res)
     {
         *f = ((pos.x - left) / w).clamp(0., 1.);
         true
@@ -1282,10 +1692,12 @@ fn slider_scale(id: &str) -> (i32, &'static str) {
         "nari-intensity" => 10,
         _ => 1,
     };
-    let unit = if matches!(id, "threshold" | "threshold-atheris" | "nari-intensity") {
-        "%"
-    } else {
-        ""
+    let unit = match id {
+        "threshold" | "threshold-atheris" | "nari-intensity" | "light" | "pad-level" | "level" => {
+            "%"
+        }
+        "minutes" | "sleep-min" | "dim-after-min" | "sleep-after-min" => " min",
+        _ => "",
     };
     (step, unit)
 }
@@ -1293,6 +1705,7 @@ fn slider_scale(id: &str) -> (i32, &'static str) {
 pub(super) fn link_at(ui: &mut Ui, o: Pos2, t: &str) -> bool {
     let r = text(ui, o, Align2::LEFT_CENTER, t, 14., INK);
     let res = hit(ui, r, t);
+    res.widget_info(|| WidgetInfo::labeled(WidgetType::Link, res.enabled(), t));
     line(
         ui,
         r.left_bottom(),
@@ -1311,6 +1724,67 @@ mod tests {
         assert_eq!(card_column_width(1060., true), 520.);
         assert_eq!(card_column_width(CARD_GRID_BREAKPOINT, true), 430.);
         assert_eq!(card_column_width(520., false), 520.);
+    }
+
+    #[test]
+    fn centered_card_grid_keeps_a_single_card_centered_in_scroll_scope() {
+        let ctx = Context::default();
+        for width in [700., 1200.] {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., width, 500.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    scroll_page(ui, "centered-card-test", |ui| {
+                        let expected = ui.available_rect_before_wrap().center().x;
+                        centered_card_grid(ui, 520., |ui| {
+                            let (bounds, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 40.),
+                                Sense::hover(),
+                            );
+                            assert!((bounds.center().x - expected).abs() < 2.);
+                            assert!((bounds.width() - 520.).abs() < 2.);
+                        });
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn shared_card_grid_stacks_without_changing_card_widths() {
+        for width in [520., 1060.] {
+            let ctx = Context::default();
+            let mut rows = [None, None];
+            let _ = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1200., 500.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(width);
+                    shared_card_columns(ui, 2, true, |ui, column| {
+                        let (bounds, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
+                        rows[column] = Some(bounds);
+                    });
+                },
+            );
+            let [Some(a), Some(b)] = rows else {
+                panic!("both columns must render");
+            };
+            assert!((a.width() - b.width()).abs() < 1.);
+            if width >= CARD_GRID_BREAKPOINT {
+                assert!((b.left() - a.right() - CARD_COLUMN_GAP).abs() < 1.);
+                assert!((a.top() - b.top()).abs() < 1.);
+            } else {
+                assert!((a.left() - b.left()).abs() < 1.);
+                assert!(b.top() >= a.bottom());
+            }
+        }
     }
 
     #[test]
@@ -1518,10 +1992,70 @@ mod tests {
     }
 
     #[test]
+    fn shared_rail_only_edits_on_primary_pointer_input() {
+        let ctx = Context::default();
+        let bounds = rect(Pos2::ZERO, 20., 20., 216., 20.);
+        let mut value = 0.5;
+        let mut frame = |events| {
+            let mut changed = false;
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| changed |= rail(ui, bounds, "level", &mut value, 100., true),
+            );
+            (changed, value)
+        };
+        for button in [
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Primary,
+        ] {
+            let [_, press, drag, release] =
+                crate::ui::test_input::drag(pos2(78., 30.), pos2(178., 30.), button)
+                    .map(|event| frame(vec![event]));
+            if button == PointerButton::Primary {
+                assert_eq!(press, (true, 0.25));
+                assert_eq!(drag, (true, 0.75));
+                assert_eq!(release.1, 0.75);
+            } else {
+                assert_eq!([press, drag, release], [(false, 0.5); 3], "{button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_secondary_drag_cannot_claim_a_primary_press_elsewhere() {
+        use crate::ui::test_input::{button, frame};
+        let ctx = Context::default();
+        let bounds = rect(Pos2::ZERO, 20., 20., 216., 20.);
+        let mut value = 0.5;
+        let start = pos2(78., 30.);
+        let away = pos2(300., 30.);
+        for event in [
+            Event::PointerMoved(start),
+            button(start, PointerButton::Secondary, true),
+            Event::PointerMoved(away),
+            button(away, PointerButton::Primary, true),
+            button(away, PointerButton::Primary, false),
+            button(away, PointerButton::Secondary, false),
+        ] {
+            frame(&ctx, 360., vec![event], |ui| {
+                rail(ui, bounds, "level", &mut value, 100., true);
+            });
+            assert_eq!(value, 0.5);
+        }
+    }
+
+    #[test]
     fn shared_mode_strip_preserves_disabled_and_explicit_reselection() {
         let ctx = Context::default();
         let bounds = Rect::from_min_size(pos2(20., 20.), vec2(472., 36.));
         let names = ["Balanced", "Performance", "Custom"];
+        let first = std::cell::Cell::new(Id::NULL);
+        ctx.enable_accesskit();
         let mut selected = 0;
         let cells = std::cell::RefCell::new(Vec::new());
         let clicked = std::cell::Cell::new(None);
@@ -1535,6 +2069,7 @@ mod tests {
                 },
                 |ui| {
                     *cells.borrow_mut() = segment_rects(ui, bounds, &names).unwrap();
+                    first.set(ui.id().with(("locked-mode-test", 0_usize)));
                     clicked.set(segment_click(
                         ui,
                         bounds,
@@ -1565,6 +2100,38 @@ mod tests {
             assert_eq!(clicked.get(), expected);
             assert_eq!(selected, if i == 2 { 2 } else { 0 });
         }
+        let activate = crate::ui::test_input::activate(first.get(), accesskit::Action::Click);
+        draw(&mut selected, vec![activate]);
+        assert_eq!((selected, clicked.get()), (0, Some(0)));
+        ctx.memory_mut(|memory| memory.request_focus(first.get()));
+        draw(&mut selected, vec![crate::ui::test_input::key(Key::Enter)]);
+        assert_eq!(clicked.get(), Some(0));
+    }
+
+    #[test]
+    fn narrow_mode_strip_still_accepts_an_explicit_popup_choice() {
+        use crate::ui::test_input::{button, frame, label};
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |events| {
+            frame(&ctx, 240., events, |ui| {
+                ui.set_width(145.);
+                if let Some(i) =
+                    option_strip_click(ui, &["Balanced", "Performance", "Custom"], selected)
+                {
+                    selected = i;
+                }
+            })
+        };
+        for name in ["Balanced", "Custom"] {
+            let pos = label(&draw(vec![]), name);
+            draw(vec![
+                Event::PointerMoved(pos),
+                button(pos, PointerButton::Primary, true),
+            ]);
+            draw(vec![button(pos, PointerButton::Primary, false)]);
+        }
+        assert_eq!(selected, 2);
     }
 
     #[test]
@@ -1870,24 +2437,34 @@ impl FeatureDisclosure {
         ui.horizontal_wrapped(|ui| self.show_inline(ui));
     }
 
-    /// For an existing, wrapping header row. Do not allocate a second row
-    /// container for status labels; the current row decides when to wrap.
+    /// Keep the status text and badge together on a wrapping header row.
+    /// At very narrow widths, individual labels can still break normally.
     pub(super) fn show_inline(self, ui: &mut Ui) {
         let labels = self.labels();
-        let beta = self.presentation().2;
-        if labels.is_empty() && !beta {
+        let badge = self.presentation().2.then(|| beta_galley(ui));
+        if labels.is_empty() && badge.is_none() {
             return;
         }
         let spacing = ui.spacing().item_spacing.x;
         ui.spacing_mut().item_spacing.x = 3.;
+        let room = ui.available_size_before_wrap().x;
+        if ui.layout().main_wrap() && room < ui.available_width() {
+            let width = labels
+                .iter()
+                .map(|(key, _)| text_width(ui, tr(key), 11.) + 3.)
+                .sum::<f32>()
+                + badge.as_ref().map_or(0., |b| beta_size(b).x);
+            if width > room {
+                ui.end_row();
+            }
+        }
         for (label, tooltip) in labels {
             let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
             if let Some(tooltip) = tooltip {
                 response.on_hover_text(tr(tooltip));
             }
         }
-        if beta {
-            let galley = beta_galley(ui);
+        if let Some(galley) = badge {
             let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
             paint_beta(ui, rect, galley);
             response.on_hover_text(tr(BETA_TOOLTIP));

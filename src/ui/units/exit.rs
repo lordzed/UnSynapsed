@@ -32,6 +32,7 @@ impl Recovery {
 impl App {
     pub(super) fn stop_playback_for_exit(&mut self) -> bool {
         let mut released = self.shortcuts.stop_for_exit();
+        self.mouse_shifts = Default::default();
         // Local playback is independent of the desktop shortcuts. Join
         // every session now, while its worker can still restore input mode.
         // Dropping the sessions after installer handoff loses these results.
@@ -44,6 +45,7 @@ impl App {
     fn stop_for_exit(&mut self, ctx: &Context, progress: &mut Recovery) {
         // Drain the worker's answers without running profile activation,
         // polling or focus logic that could acquire a fresh lease.
+        self.automatic_audio.cancel();
         self.replies();
         progress.observe(self.audio_route.stop_for_exit(ctx));
         self.poll_game_library(ctx, false);

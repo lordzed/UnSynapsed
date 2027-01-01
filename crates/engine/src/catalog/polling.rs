@@ -254,6 +254,17 @@ pub(super) fn shared_minimum(pid: u16) -> Option<[u8; 4]> {
 // These mouse receivers have isDongleHyperpollingDevice enabled in
 // products 158, 192 and 194. Their high-speed list starts at a 4 kHz cap.
 // 00C3 is the factory HyperPolling edition, distinct from 00B7 via 00B3.
+pub(crate) fn shared_2k_firmware(pid: u16, firmware: Option<[u8; 4]>) -> bool {
+    let minimum = match pid {
+        crate::model::DONGLE => [1, 2, 0, 0], // Naga V3 Pro uses the dedicated mouse editor.
+        _ => match shared_minimum(pid) {
+            Some(v) => v,
+            None => return false,
+        },
+    };
+    firmware.is_some_and(|v| v[0] != 0 && !v.contains(&255) && v >= minimum)
+}
+
 fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
     match pid {
         0x9f => Some([1, 3, 1, 0]),
@@ -261,6 +272,29 @@ fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
         0xc3 => Some([2, 0, 0, 0]),
         _ => None,
     }
+}
+
+/// The mouse firmware floor for a specific polling route. A zero floor
+/// means there is no version to advertise. Eligibility still depends on
+/// a live read, pairing and the available rate selectors.
+pub fn mouse_requirement(
+    pid: u16,
+    via: Option<u16>,
+    shared_dock: bool,
+) -> Option<(u16, super::firmware::Version)> {
+    let (hz, raw) = match via {
+        None => (8000, bundled_threshold(pid)?),
+        Some(receiver) => {
+            let shared = receiver == DOCK && shared_dock;
+            paired_mouse(pid, receiver, shared, None)?;
+            if shared {
+                (2000, shared_minimum(pid)?)
+            } else {
+                (8000, mouse_rates(pid)?.1)
+            }
+        }
+    };
+    Some((hz, super::firmware::Version::reported(raw)?))
 }
 
 pub(crate) fn mouse_firmware(link: &mut Link) -> Option<[u8; 4]> {
@@ -283,10 +317,7 @@ pub fn paired_mouse(
     }
     let (base, required) = mouse_rates(pid)?;
     let max = if shared {
-        if receiver == DOCK
-            && let Some(minimum) = shared_minimum(pid)
-            && firmware.is_some_and(|v| v[0] != 0 && !v.contains(&255) && v >= minimum)
-        {
+        if receiver == DOCK && shared_2k_firmware(pid, firmware) {
             2000
         } else {
             1000
@@ -507,6 +538,11 @@ fn mouse_limit_hint(
         if control_limit(pid, via, shared_dock, Some(control)) == 2000 {
             return Some("Up to 2,000 Hz while two devices are paired to the dock.".into());
         }
+        if let Some((2000, required)) = mouse_requirement(pid, via, shared_dock) {
+            return Some(format!(
+                "With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware {required} or later."
+            ));
+        }
         return Some("Up to 1,000 Hz while two devices are paired to the dock.".into());
     }
     if !matches!(control, Control::FastPolling { .. }) {
@@ -543,8 +579,10 @@ fn mouse_limit_hint(
 /// On these wireless keyboards the bundled radio has a different cap
 /// from a keyboard paired by itself to an 8 kHz multi-device dock.
 pub fn limit(pid: u16, via: Option<u16>, shared_dock: bool) -> u16 {
-    if shared_dock && (pid == DOCK || via == Some(DOCK))
-        || matches!(pid, 0x2c9 | 0x2d2 | 0x2d5) && via != Some(DOCK)
+    if via.is_some_and(crate::pairing::original::host)
+        || shared_dock && (pid == DOCK || via == Some(DOCK))
+        || matches!(pid, 0x2c9 | 0x2d2 | 0x2d5)
+            && !matches!(via, Some(DOCK | crate::pairing::HYPERPOLLING))
         || via == Some(0xcf) && mouse_rates(pid).is_some()
     {
         1000
@@ -755,6 +793,16 @@ impl Profile {
     }
 }
 
+pub(super) fn verify_key(link: &mut Link, reviewed: Option<&crate::model::Slot>) -> Result<()> {
+    if let Some(key) = reviewed {
+        ensure!(
+            onboard::polling_key(link, key.id)? == *key,
+            "The profile in this slot has changed"
+        );
+    }
+    Ok(())
+}
+
 // High-speed mice expose a temporary rate
 // (selector zero) and a stored rate per slot. Check both independently.
 pub(super) fn change_live_and_stored(
@@ -763,11 +811,18 @@ pub(super) fn change_live_and_stored(
     slot: u8,
     old: Value,
     hz: u16,
+    reviewed: Option<&crate::model::Slot>,
 ) -> Result<()> {
     let new = Value::Polling(hz);
     let saved = control
         .read_at(l, slot)
         .context("Cannot verify the saved polling rate")?;
+    // A stored selector can take long enough for a separate live edit.
+    // Recheck both the live rate and its active bank after each slot GET.
+    ensure!(
+        control.read(l)? == old,
+        "Receiver rate changed. Read controls again"
+    );
     ensure!(
         control.edit_slot(l)? == slot,
         "Profile changed. Read controls again"
@@ -779,18 +834,18 @@ pub(super) fn change_live_and_stored(
         );
     }
     if old != new {
+        verify_key(l, reviewed)?;
         control.set_fast(l, 0, hz)?;
         ensure!(
             settled_value(old, || control.read(l))? == new,
             "Live rate did not change. Storage was skipped"
         );
-    } else {
-        ensure!(
-            control.read(l)? == old,
-            "Receiver rate changed. Read controls again"
-        );
     }
     let current = control.read_at(l, slot)?;
+    ensure!(
+        control.read(l)? == new,
+        "Receiver rate changed. Read controls again"
+    );
     ensure!(
         control.edit_slot(l)? == slot,
         "Profile changed. Polling rate was not stored"
@@ -802,6 +857,7 @@ pub(super) fn change_live_and_stored(
         current == saved,
         "Live rate changed. The saved rate changed separately and was left alone"
     );
+    verify_key(l, reviewed)?;
     control
         .set_fast(l, slot, hz)
         .context("Live rate changed. Could not confirm the saved rate")?;
@@ -823,6 +879,7 @@ pub(super) fn change_live_and_stored(
         && control.read(l)? == new
         && control.edit_slot(l)? == slot
     {
+        verify_key(l, reviewed)?;
         control.set_fast(l, 0, original)?;
         ensure!(
             settled_value(new, || control.read(l))? == old,
@@ -952,13 +1009,7 @@ impl Session {
                 && self.2 == reviewed.map(|key| key.id),
             "Polling profile changed. Read controls again"
         );
-        if let Some(key) = reviewed {
-            ensure!(
-                onboard::polling_key(link, key.id)? == *key,
-                "The profile in this slot has changed"
-            );
-        }
-        Ok(())
+        verify_key(link, reviewed)
     }
 
     pub fn apply_manual_rate(
@@ -976,7 +1027,7 @@ impl Session {
         // apply consumes this one-shot authorization. Observe actual SETs,
         // including partial live/stored changes, without resending any report.
         let written = self.observe_polling_writes()?;
-        let result = self.apply(change);
+        let result = self.apply_pinned(change, &mut None, reviewed);
         if written.get() {
             result.context(UnconfirmedRate)
         } else {
@@ -1044,6 +1095,12 @@ pub fn preference(pid: u16) -> String {
         "Polling Rate",
         &format!("Full-Screen Polling Rate ({pid:04X})"),
     )
+}
+
+/// Informational source state shared by the two rates in a Synapse
+/// profile. This key is deliberately separate from runtime rule approval.
+pub fn imported_switch() -> String {
+    crate::product::preference_key("Performance", "Polling Rate", "Imported in-game switching")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1219,6 +1276,15 @@ impl Switcher {
         session: &mut Session,
         fullscreen: Option<bool>,
     ) -> Result<Option<u16>> {
+        self.update_reviewed(session, fullscreen, None)
+    }
+
+    fn update_reviewed(
+        &mut self,
+        session: &mut Session,
+        fullscreen: Option<bool>,
+        reviewed: Option<&crate::model::Slot>,
+    ) -> Result<Option<u16>> {
         // Focus can briefly disappear during Alt+Tab or on the desktop.
         // Fall back to the desktop rate and keep the rule armed.
         let target = if fullscreen == Some(true) {
@@ -1245,30 +1311,35 @@ impl Switcher {
                 "Polling rate was changed by another controller"
             );
             onboard::guard(link, self.slot)?;
+            verify_key(link, reviewed)?;
             self.check_link(link)?;
             self.control.set_fast(link, 0, target)?;
             ensure!(
                 settled_value(previous, || self.live(link))? == Value::Polling(target),
                 "Temporary polling change was not confirmed"
             );
-        } else if !software {
-            onboard::guard(link, self.slot)?;
-            self.check_link(link)?;
-            self.control
-                .change(link, Value::Polling(self.current), Value::Polling(target))?;
         } else {
             onboard::guard(link, self.slot)?;
             self.check_link(link)?;
-            ensure!(
-                self.control.rates_for(link.pid).contains(&target) && fits_link(link, target),
-                "Unsupported polling rate on this connection"
-            );
-            // Ordinary/profile polling can persist to the device. Use the
-            // existing verified change path, and never retry a failed SET.
-            if let Err(error) =
-                self.control
-                    .change(link, Value::Polling(self.current), Value::Polling(target))
-            {
+            if software {
+                ensure!(
+                    self.control.rates_for(link.pid).contains(&target) && fits_link(link, target),
+                    "Unsupported polling rate on this connection"
+                );
+            }
+            // Ordinary/profile polling can persist to the device. Keep the
+            // reviewed bank across the control's own final rate read.
+            if let Err(error) = self.control.change_from(
+                link,
+                Value::Polling(self.current),
+                Value::Polling(target),
+                self.slot,
+                reviewed.map(super::EditReview::Polling),
+                &mut None,
+            ) {
+                if !software {
+                    return Err(error);
+                }
                 return Err(error.context(
                     match self
                         .check_link(link)
@@ -1443,6 +1514,7 @@ impl Guarded {
                 ensure!(slot != 0, "The stored polling selector is unavailable");
                 onboard::guard(link, p.slot)?;
                 ensure!(c.edit_slot(link)? == slot, "Polling profile changed");
+                verify_key(link, expected)?;
                 p.check_link(link)?;
                 c.set_fast(link, slot, rule.desktop)?;
                 ensure!(
@@ -1652,7 +1724,8 @@ impl Guarded {
                 policy.current = now;
                 self.paused = false;
             }
-            let changed = policy.update(session, full)?;
+            let changed =
+                policy.update_reviewed(session, full, self.key.as_ref().map(|(key, _)| key))?;
             if changed.is_some() {
                 ensure!(
                     Self::identity(session, policy.slot, policy.rule.pid)? == self.key,
@@ -1738,7 +1811,12 @@ impl Guarded {
                 "Another controller changed the saved polling rate"
             );
             if saved != rule.desktop {
+                ensure!(
+                    policy.live(link)? == Value::Polling(policy.current),
+                    "Another controller changed the polling rate"
+                );
                 ensure!(prior.edit_slot(link)? == slot, "Polling profile changed");
+                verify_key(link, self.key.as_ref().map(|(key, _)| key))?;
                 policy.check_link(link)?;
                 prior.set_fast(link, slot, rule.desktop)?;
                 ensure!(
@@ -1865,6 +1943,9 @@ mod tests {
         missing_ack: Option<u8>,
         queries: Vec<(u8, u8)>,
         external_rate_on_live_write: Option<u8>,
+        external_live_on_saved_read: Option<(usize, u8)>,
+        replace_on_rate_read: Option<(u8, usize)>,
+        skip_rate_reads: usize,
         ignore_slot_write: bool,
         lag: bool,
         stale: Option<u8>,
@@ -1918,6 +1999,13 @@ mod tests {
                         assert!(matches!(r[5], 1 | 2));
                         d.queries.push((r[5], r[8]));
                         r[9] = d.stale.take().unwrap_or(d.fast[slot]);
+                        if slot != 0
+                            && let Some((after, rate)) = d.external_live_on_saved_read
+                            && after == d.writes.len()
+                        {
+                            d.external_live_on_saved_read = None;
+                            d.fast[0] = rate;
+                        }
                         if slot == 0 && d.short_live_only && r[5] != 1 {
                             r[0] = 5;
                         }
@@ -1974,6 +2062,16 @@ mod tests {
                     d.writes.push((r[8], r[9]));
                 }
                 other => panic!("unexpected operation {other:?}"),
+            }
+            if matches!((r[6], r[7]), (0, 0x8e | 0xc0))
+                && d.replace_on_rate_read == Some((r[8], d.writes.len()))
+            {
+                if d.skip_rate_reads == 0 {
+                    d.replace_on_rate_read = None;
+                    d.identity += 1;
+                } else {
+                    d.skip_rate_reads -= 1;
+                }
             }
             r[88] = r[2..88].iter().fold(0, |a, x| a ^ x);
             Ok(())
@@ -2798,7 +2896,9 @@ mod tests {
                     (live_len, 0),
                     (2, slot),
                     (live_len, 0),
+                    (live_len, 0),
                     (2, slot),
+                    (live_len, 0),
                     (2, slot),
                     (live_len, 0)
                 ]
@@ -3058,7 +3158,17 @@ mod tests {
             // Read storage before changing live, before saving and after saving.
             assert_eq!(
                 d.queries,
-                [(1, 0), (1, 0), (2, 1), (1, 0), (2, 1), (2, 1), (1, 0)]
+                [
+                    (1, 0),
+                    (1, 0),
+                    (2, 1),
+                    (1, 0),
+                    (1, 0),
+                    (2, 1),
+                    (1, 0),
+                    (2, 1),
+                    (1, 0)
+                ]
             );
         }
         Ok(())
@@ -3094,6 +3204,31 @@ mod tests {
             assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
             assert_eq!(device.borrow().writes[3..], [(0, 2)]);
             assert_eq!(device.borrow().fast[..2], [2, 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_change_during_storage_checks_stops_the_next_polling_write() -> Result<()> {
+        for (pid, receiver, slot) in [(0xc3, None, 1), (0xcd, Some((0xa4, false)), 3)] {
+            for after in [0, 1] {
+                let (mut link, device) = fixture(
+                    pid,
+                    Device {
+                        receiver,
+                        slot,
+                        ..bundle([9; 4], if receiver.is_some() { MOUSE } else { 0xff })
+                    },
+                );
+                let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+                let old = fast.read(&mut link)?;
+                device.borrow_mut().external_live_on_saved_read = Some((after, 4));
+                assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
+                let d = device.borrow();
+                assert_eq!(d.writes, [(0, 2)][..after]);
+                assert_eq!(d.fast[0], 4);
+                assert_eq!(d.fast[usize::from(slot)], 8);
+            }
         }
         Ok(())
     }
@@ -3217,6 +3352,45 @@ mod tests {
         }
     }
     #[test]
+    fn feature_minimum_is_specific_to_the_mouse_and_current_receiver() {
+        use super::super::firmware::Version;
+        let v = |raw| Version::reported(raw).unwrap();
+        assert_eq!(mouse_requirement(0xa5, None, false), None);
+        assert_eq!(mouse_requirement(0xa6, None, false), None);
+        assert_eq!(mouse_requirement(0xa6, Some(0xcf), false), None);
+        assert_eq!(mouse_requirement(0xa6, Some(0xa4), false), None);
+        assert_eq!(
+            mouse_requirement(0xa6, Some(0xb3), false),
+            Some((8000, v([2, 0, 2, 0])))
+        );
+        assert_eq!(mouse_requirement(0xa6, Some(DOCK), true), None);
+        assert_eq!(
+            mouse_requirement(0xab, Some(DOCK), true),
+            Some((2000, v([3, 0, 1, 0])))
+        );
+        assert_eq!(
+            mouse_requirement(0xab, Some(DOCK), false),
+            Some((8000, v([2, 0, 2, 0])))
+        );
+        assert_eq!(
+            mouse_requirement(0xc3, None, false),
+            Some((8000, v([2, 0, 0, 0])))
+        );
+        for &pid in PRODUCTS.keys() {
+            for &(receiver, _) in crate::pairing::RECEIVERS {
+                for shared in [false, true] {
+                    if let Some((hz, _)) = mouse_requirement(pid, Some(receiver), shared) {
+                        let control =
+                            paired_mouse(pid, receiver, shared && receiver == DOCK, Some([9; 4]))
+                                .unwrap();
+                        assert!(control.rates_for(pid).contains(&hz));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_dock_uses_only_the_reviewed_mouse_firmware_thresholds() -> Result<()> {
         let thresholds = [
             (0xab, [3, 0, 1, 0]),
@@ -3274,6 +3448,11 @@ mod tests {
                 d.borrow_mut().firmware = firmware;
                 let slow = for_link(&mut link, control(pid));
                 assert_eq!(slow.rates_for(pid), [125, 500, 1000]);
+                let requirement = super::super::firmware::Version::reported(required).unwrap();
+                assert!(
+                    mouse_hint(pid, Some(DOCK), true, slow)
+                        .is_some_and(|hint| hint.contains(&requirement.to_string()))
+                );
                 assert!(fast.change(&mut link, old, Value::Polling(2000)).is_err());
             }
             d.borrow_mut().firmware = required;
@@ -3648,6 +3827,62 @@ mod tests {
     }
 
     #[test]
+    fn manual_profile_rate_retains_the_reviewed_header_across_the_last_read() -> Result<()> {
+        let pid = 0x02b3;
+        let (mut session, device) = profile_fixture(pid, true)?;
+        let (link, rows) = session.0.as_mut().unwrap();
+        let key = onboard::polling_key(link, 2)?;
+        let change = super::super::Change {
+            pid,
+            control: rows[0].0,
+            previous: Value::Polling(1000),
+            next: Value::Polling(500),
+        };
+        device.borrow_mut().replace_on_rate_read = Some((2, 0));
+        let error = session.apply_manual_rate(change, Some(&key)).unwrap_err();
+        assert!(!error.is::<UnconfirmedRate>());
+        assert_eq!(device.borrow().identity, 2);
+        assert!(device.borrow().writes.is_empty());
+        assert_eq!(device.borrow().mode_queries, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replacement_during_manual_rate_storage_stops_the_next_set() -> Result<()> {
+        let pid = 0xcd;
+        for after in [0, 1, 2] {
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    receiver: Some((0xa4, false)),
+                    slot: 3,
+                    identity: 1,
+                    ignore_slot_write: after == 2,
+                    ..bundle([9; 4], MOUSE)
+                },
+            );
+            let control = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+            let previous = control.read(&mut link)?;
+            let key = onboard::polling_key(&mut link, 3)?;
+            let mut session = Session::from_controls(link, vec![(control, previous)], Some(3));
+            let change = super::super::Change {
+                pid,
+                control,
+                previous,
+                next: Value::Polling(4000),
+            };
+            device.borrow_mut().replace_on_rate_read = Some((3, after));
+            let error = session.apply_manual_rate(change, Some(&key)).unwrap_err();
+            assert_eq!(error.is::<UnconfirmedRate>(), after > 0);
+            let d = device.borrow();
+            assert_eq!(d.identity, 2);
+            assert_eq!(d.writes, [(0, 2), (3, 2)][..after]);
+            assert_eq!(d.mode_queries, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn manual_rate_distinguishes_a_lost_ack_from_an_external_change() -> Result<()> {
         for lost in [false, true] {
             let (mut session, device) = profile_fixture(0x02b3, true)?;
@@ -3711,6 +3946,122 @@ mod tests {
         Ok(())
     }
 
+    fn wireless_keyboard() -> (Session, Rc<RefCell<Device>>) {
+        let pid = 0x2b4;
+        let (link, device) = fixture(
+            pid,
+            Device {
+                slot: 2,
+                identity: 1,
+                fast: [8; 6],
+                short_mode: true,
+                ..Default::default()
+            },
+        );
+        (
+            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(2)),
+            device,
+        )
+    }
+
+    #[test]
+    fn automatic_rates_recheck_the_reviewed_bank_after_the_last_rate_read() -> Result<()> {
+        for (pid, selector) in [(0xcc, 2), (0x2b3, 2), (0x2b4, 0)] {
+            for restoring in [false, true] {
+                let (mut session, device) = if pid == 0x2b4 {
+                    wireless_keyboard()
+                } else {
+                    profile_fixture(pid, pid != 0xcc)?
+                };
+                let rule = Rule {
+                    pid,
+                    desktop: 1000,
+                    fullscreen: if pid == 0x2b4 { 4000 } else { 500 },
+                };
+                let mut policy = Guarded::start(&mut session, rule)?;
+                if restoring {
+                    policy.step(&mut session, Some(true))?;
+                }
+                let baseline = device.borrow().writes.clone();
+                device.borrow_mut().replace_on_rate_read = Some((selector, baseline.len()));
+                if restoring {
+                    assert!(policy.finish(&mut session).is_err());
+                } else {
+                    assert!(policy.step(&mut session, Some(true)).is_err());
+                }
+                let d = device.borrow();
+                assert_eq!(d.identity, 2);
+                assert_eq!(d.writes, baseline, "{pid:04X}, restoring={restoring}");
+                assert_eq!(d.mode_queries != 0, pid == 0xcc);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_storage_rechecks_the_reviewed_bank_before_saving() -> Result<()> {
+        for activating in [false, true] {
+            let (mut session, device) = wireless_keyboard();
+            let rule = Rule {
+                pid: 0x2b4,
+                desktop: 1000,
+                fullscreen: 4000,
+            };
+            let desired = Rule {
+                desktop: 2000,
+                ..rule
+            };
+            let mut policy = Guarded::start(&mut session, rule)?;
+            let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
+            device.borrow_mut().replace_on_rate_read = Some((2, 0));
+            if activating {
+                // First verify the editor reading, then replace the bank
+                // during the separate stored-selector preflight.
+                device.borrow_mut().skip_rate_reads = 1;
+                assert!(Guarded::activate(&mut session, desired, true, true, Some(&key)).is_err());
+            } else {
+                assert!(policy.revise(&mut session, desired, false).is_err());
+            }
+            let d = device.borrow();
+            assert_eq!(d.identity, 2);
+            assert!(
+                d.writes.is_empty(),
+                "activating={activating}: {:?}",
+                d.writes
+            );
+            assert_eq!(d.mode_queries, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revising_a_rule_keeps_a_live_change_made_during_storage_checks() -> Result<()> {
+        let (mut session, device) = wireless_keyboard();
+        let rule = Rule {
+            pid: 0x2b4,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let mut policy = Guarded::start(&mut session, rule)?;
+        device.borrow_mut().external_live_on_saved_read = Some((0, 2));
+        assert!(
+            policy
+                .revise(
+                    &mut session,
+                    Rule {
+                        desktop: 2000,
+                        ..rule
+                    },
+                    false
+                )
+                .is_err()
+        );
+        let d = device.borrow();
+        assert_eq!(d.fast[0], 2);
+        assert!(d.writes.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn software_profile_polling_uses_normal_control_without_mode_query() -> Result<()> {
         let pid = 0x02b3; // BlackWidow V4 Pro 75%, wired
@@ -3752,20 +4103,8 @@ mod tests {
     fn wireless_blackwidow_overrides_only_the_verified_live_rate() -> Result<()> {
         let pid = 0x02b4;
         assert!(PRODUCTS[&pid].software_switching());
-        let c = control(pid);
         for mismatch in 0..3 {
-            let (link, device) = fixture(
-                pid,
-                Device {
-                    slot: 2,
-                    identity: 1,
-                    fast: [8; 6],
-                    short_mode: true,
-                    ..Default::default()
-                },
-            );
-            let mut session =
-                Session::from_controls(link, vec![(c, Value::Polling(1000))], Some(2));
+            let (mut session, device) = wireless_keyboard();
             let rule = Rule {
                 pid,
                 desktop: 1000,
@@ -3840,18 +4179,7 @@ mod tests {
     #[test]
     fn wireless_blackwidow_desktop_edit_only_stores_the_explicit_choice() -> Result<()> {
         let pid = 0x2b4;
-        let c = control(pid);
-        let (link, device) = fixture(
-            pid,
-            Device {
-                slot: 2,
-                identity: 1,
-                fast: [8; 6],
-                short_mode: true,
-                ..Default::default()
-            },
-        );
-        let mut session = Session::from_controls(link, vec![(c, Value::Polling(1000))], Some(2));
+        let (mut session, device) = wireless_keyboard();
         let original = Rule {
             pid,
             desktop: 1000,
@@ -3876,18 +4204,7 @@ mod tests {
     #[test]
     fn profile_activation_software_handover_uses_only_the_fullscreen_target() -> Result<()> {
         let pid = 0x2b4;
-        let (link, device) = fixture(
-            pid,
-            Device {
-                slot: 2,
-                identity: 1,
-                fast: [8; 6],
-                short_mode: true,
-                ..Default::default()
-            },
-        );
-        let mut session =
-            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(2));
+        let (mut session, device) = wireless_keyboard();
         let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
         let mut old = Guarded::start(
             &mut session,
@@ -3972,18 +4289,7 @@ mod tests {
     #[test]
     fn profile_activation_rejects_replaced_slot_before_writing() -> Result<()> {
         let pid = 0x2b4;
-        let (link, device) = fixture(
-            pid,
-            Device {
-                slot: 2,
-                identity: 1,
-                fast: [8; 6],
-                short_mode: true,
-                ..Default::default()
-            },
-        );
-        let mut session =
-            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(2));
+        let (mut session, device) = wireless_keyboard();
         let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
         device.borrow_mut().identity = 2;
         assert!(

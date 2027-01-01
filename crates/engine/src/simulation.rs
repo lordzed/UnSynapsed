@@ -1,4 +1,11 @@
 //! In-memory HID endpoint. These tests never enumerate a real USB bus.
+
+#[cfg(test)]
+mod assignment_macros;
+#[cfg(test)]
+mod lighting_power;
+#[cfg(test)]
+mod lighting_restore;
 #[cfg(test)]
 use crate::{bindings::*, device::Area};
 use crate::{
@@ -233,7 +240,16 @@ fn response(d: &[u8; 90], data: &[u8]) -> Vec<u8> {
     reply
 }
 
-fn header_page(d: &[u8; 90], slot: &Slot) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn named_bank(id: u8) -> Slot {
+    Slot {
+        id,
+        label: "Work".into(),
+        identity: Some([id; 16]),
+    }
+}
+
+pub(crate) fn header_page(d: &[u8; 90], slot: &Slot) -> Vec<u8> {
     assert_eq!(d[8], slot.id);
     let mut page = d[8..8 + usize::from(d[5])].to_vec();
     if d[9..11] == [0, 0] {
@@ -275,7 +291,21 @@ pub fn dimming_mouse(
 
 /// BlackWidow Elite. Selector zero keeps reporting 100% independently
 /// of the adjustable backlight in the active profile.
-pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+pub fn keyboard(slot: u8, level: u8, observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    keyboard_level(slot, slot, level, observe)
+}
+
+/// Same keyboard and bank, with selector zero for global live brightness.
+pub fn live_keyboard(slot: u8, level: u8, observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    keyboard_level(slot, 0, level, observe)
+}
+
+fn keyboard_level(
+    slot: u8,
+    selector: u8,
+    mut level: u8,
+    mut observe: impl FnMut(&[u8; 90]) + 'static,
+) -> Link {
     let key = Slot {
         id: slot,
         label: "Work".into(),
@@ -290,9 +320,9 @@ pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 's
             (0, 0x84) => vec![0, 0],
             (3, 0x80) => vec![d[8], d[9], 0],
             (15, 0x80) => vec![5, 0, 3, 6, 22],
-            (15, 0x84) => vec![d[8], d[9], if d[8] == 0 { 255 } else { level }],
+            (15, 0x84) => vec![d[8], d[9], if d[8] == selector { level } else { 255 }],
             (15, 4) => {
-                assert_eq!([d[1], d[8], d[9]], [0x1f, slot, 5]);
+                assert_eq!([d[1], d[8], d[9]], [0x1f, selector, 5]);
                 level = d[10];
                 d[8..11].to_vec()
             }
@@ -307,15 +337,29 @@ pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 's
 }
 
 /// The Blade power rule darkens the live selector, never the stored one.
-pub fn blade_backlight(mut live: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+pub fn blade_backlight(live: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    blade_levels(live, 127, move |d| {
+        if d[6..8] == [3, 3] {
+            assert_eq!(
+                d[8], 0,
+                "idle rule attempted to change the stored brightness"
+            );
+        }
+        observe(d);
+    })
+}
+
+/// A deliberate key press changes the stored value independently of idle.
+pub fn blade_levels(live: u8, stored: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    let mut levels = [live, stored];
     let mut link = intercept(move |endpoint, d| {
         assert_eq!(d[88], checksum(d));
         observe(d);
         let data = match (d[6], d[7]) {
-            (3, 0x83) if d[9] == 5 => vec![d[8], 5, if d[8] == 0 { live } else { 127 }],
+            (3, 0x83) if d[9] == 5 => vec![d[8], 5, levels[usize::from(d[8])]],
             (3, 3) => {
-                assert_eq!([d[1], d[8], d[9]], [0x1f, 0, 5]);
-                live = d[10];
+                assert_eq!([d[1], d[9]], [0x1f, 5]);
+                levels[usize::from(d[8])] = d[10];
                 d[8..11].to_vec()
             }
             (_, op) if op >= 128 => vec![],
@@ -337,6 +381,62 @@ pub fn mock(fail: bool) -> Link {
             ..Default::default()
         }),
     }
+}
+
+/// Two changing receiver slots and a selected onboard profile, backed by
+/// the ordinary live registers. Tests can inspect every attempted report.
+pub fn game_dock(mut before: impl FnMut(&[u8; 90]) -> ([u8; 7], Slot) + 'static) -> Result<Link> {
+    let mut lit = crate::live_effects::LiveEffects::lit_mock()?;
+    Ok(intercept(move |endpoint, d| {
+        assert_eq!(d[88], checksum(d));
+        let (slots, slot) = before(d);
+        endpoint.reply = match (d[6], d[7]) {
+            (0, 0xbf) => response(d, &slots),
+            (5, 0x84) => response(d, &[slot.id]),
+            (5, 0x88) => response(d, &header_page(d, &slot)),
+            _ => {
+                lit.io.send(d)?;
+                lit.io.recv()?.to_vec()
+            }
+        };
+        Ok(())
+    }))
+}
+
+pub fn receiver(pid: u16, slots: [u8; 7]) -> Link {
+    if crate::pairing::original::host(pid) {
+        let class = if crate::pairing::keyboard(pid) { 2 } else { 1 };
+        let [hi, lo] = pid.to_be_bytes();
+        let mut link = intercept(move |endpoint, d| {
+            assert_eq!(d[1] & 0xe0, if class == 2 { 0x80 } else { 0 });
+            endpoint.reply = match (d[6], d[7]) {
+                (0, 0xbf) => response(d, &slots),
+                (0, 0xc5) => response(d, &[class, hi, lo]),
+                _ => panic!("Unexpected bundled receiver command"),
+            };
+            Ok(())
+        });
+        link.pid = pid;
+        return link;
+    }
+    if pid != crate::pairing::HYPERPOLLING {
+        return Link { pid, ..dock(slots) };
+    }
+    let keyboard = slots[1..]
+        .chunks_exact(3)
+        .any(|s| crate::pairing::keyboard(u16::from_be_bytes([s[1], s[2]])));
+    let major = if keyboard { 3 } else { 2 };
+    let mut link = intercept(move |endpoint, d| {
+        assert_eq!(d[1], BASE);
+        endpoint.reply = match (d[6], d[7]) {
+            (0, 0xbf) => response(d, &slots),
+            (0, 0x87) => response(d, &[major, 1, 0, 0, major, 1, 0, 0]),
+            _ => panic!("Unexpected HyperPolling command"),
+        };
+        Ok(())
+    });
+    link.pid = pid;
+    link
 }
 
 pub fn dock(slots: [u8; 7]) -> Link {
@@ -367,9 +467,18 @@ fn full_threshold_range_and_local_cap_are_independent() {
     p.low = 85;
     link.apply(Area::Power, &p).unwrap();
     assert_eq!(link.snapshot(false).unwrap().profile.low, 85);
-    assert_eq!(p.desired(Some(80), false, false, ""), 125);
-    assert_eq!(p.desired(Some(80), true, false, ""), p.hz);
-    assert_eq!(p.desired(Some(90), false, false, ""), p.hz);
+    assert_eq!(
+        p.desired(Some(80), crate::catalog::Charge::Known(false), false, ""),
+        Some(125)
+    );
+    assert_eq!(
+        p.desired(Some(80), crate::catalog::Charge::Known(true), false, ""),
+        Some(p.hz)
+    );
+    assert_eq!(
+        p.desired(Some(90), crate::catalog::Charge::Known(false), false, ""),
+        Some(p.hz)
+    );
     p.low = 101;
     assert!(link.apply(Area::Power, &p).is_err());
 }
@@ -453,6 +562,30 @@ fn top_button_profile_cycle_uses_ten_bytes_and_survives_a_lost_ack() {
         l.apply(Area::Keys, &p).unwrap();
         assert_eq!(l.key(0, 128).unwrap(), [7, 1, 4, 0, 0, 0, 0]);
     }
+}
+
+#[test]
+fn rejected_button_cannot_claim_a_matching_change_by_another_editor() -> Result<()> {
+    for status in [3, 4, 5] {
+        let mut l = intercept(move |m, d| {
+            full_inventory(m, d)?;
+            if d[6..8] == [2, 12] {
+                // A different editor applied the same binding. Only a
+                // genuine timeout allows our command to use that readback.
+                m.reply[0] = status;
+            }
+            Ok(())
+        });
+        let mut p = Profile::default();
+        p.maps.insert(64, Binding::new(ActionKind::DoubleClick));
+        assert_eq!(
+            l.apply(Area::Keys, &p).is_ok(),
+            status == 4,
+            "status {status}"
+        );
+        assert_eq!(l.key(0, 64)?, p.maps[&64].encode()?);
+    }
+    Ok(())
 }
 
 #[test]
@@ -810,6 +943,57 @@ fn delete_rechecks_known_references_after_the_confirmation_prompt() {
 }
 
 #[test]
+fn macro_storage_separates_recyclable_bytes_and_pins_dependencies_without_writing() -> Result<()> {
+    let mut l = intercept(|m, d| {
+        assert!(d[7] >= 128);
+        if d[6] == 6 {
+            assert!(matches!(d[7], 128 | 139 | 142));
+        }
+        full_inventory(m, d)?;
+        match (d[6], d[7]) {
+            (6, 142) => {
+                m.reply[14..18].copy_from_slice(&512u32.to_be_bytes());
+                m.reply[18..22].copy_from_slice(&2048u32.to_be_bytes());
+            }
+            (2, 140) if matches!(d[8], 0 | 2 | 5) && d[9] == 64 && d[10] == 1 => {
+                m.reply[11..18].copy_from_slice(&[3, 3, 0, 1, 1, 0, 0]);
+            }
+            _ => (),
+        }
+        m.reply[88] = checksum(&m.reply);
+        Ok(())
+    });
+    let report = l.macro_storage()?;
+    assert_eq!(report.memory.available, 512);
+    assert_eq!(report.memory.recyclable, Some(2048));
+    assert!(report.ids.is_empty());
+    assert_eq!(report.free_ids(), Some(99));
+    assert_eq!(report.references, Ok([(1, [0, 2, 5].into())].into()));
+    Ok(())
+}
+
+#[test]
+fn macro_storage_refuses_changed_capacity() {
+    let mut bytes = 512u32;
+    let mut l = intercept(move |m, d| {
+        assert!(d[7] >= 128);
+        full_inventory(m, d)?;
+        if d[6..8] == [6, 142] {
+            m.reply[14..18].copy_from_slice(&bytes.to_be_bytes());
+            bytes += 256;
+            m.reply[88] = checksum(&m.reply);
+        }
+        Ok(())
+    });
+    assert!(
+        l.macro_storage()
+            .unwrap_err()
+            .to_string()
+            .contains("inventory changed")
+    );
+}
+
+#[test]
 fn deleted_macro_is_not_reused_while_any_button_still_references_it() {
     let mut l = intercept(full_inventory);
     let seq = Sequence {
@@ -986,6 +1170,44 @@ fn dedicated_control_reads_are_scoped_and_skip_assignments() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn only_one_declared_slot_byte_can_authorize_a_mouse_edit() {
+    for route in ROUTES {
+        for (payload, expected) in [
+            (&[1][..], Some(1)),
+            (&[5], Some(5)),
+            (&[], None),
+            (&[0], None),
+            (&[6], None),
+            (&[1, 2], None),
+            (&[1, 0], None),
+            (&[5; 80], None),
+        ] {
+            let mut link = intercept(move |m, d| {
+                assert!(d[7] >= 0x80, "Unexpected SET during preflight");
+                if (d[6], d[7]) == (5, 0x84) {
+                    assert_eq!((d[1], d[5]), (MOUSE, 1));
+                    m.reply = response(d, payload);
+                    if payload.len() == 1 {
+                        // Legacy HID padding outside the declared field is irrelevant.
+                        m.reply[9] = 0xff;
+                        m.reply[88] = checksum(&m.reply);
+                    }
+                    return Ok(());
+                }
+                m.send(d)
+            });
+            link.pid = route.id;
+            let prepared = link.prepare_apply(Area::Keys, &Profile::default());
+            if expected.is_some() {
+                assert_eq!(prepared.unwrap().slot, expected, "{:04X}", route.id);
+            } else {
+                assert!(prepared.is_err(), "{:04X} {payload:?}", route.id);
+            }
+        }
+    }
+}
+
 // Intercept a simulated transfer at either side of the write, including
 // a missing acknowledgement after firmware has applied a command.
 fn intercept<F: FnMut(&mut Mouse, &[u8; 90]) -> Result<()> + 'static>(hook: F) -> Link {
@@ -1022,6 +1244,7 @@ pub(crate) fn lighting_dock(
             let (awake, contact, slot) = state();
             (awake, contact, contact.into(), slot)
         },
+        false,
         written,
     )
 }
@@ -1029,6 +1252,7 @@ pub(crate) fn lighting_dock(
 #[cfg(test)]
 pub(crate) fn charging_dock(
     state: impl Fn() -> (bool, bool, u8, u8) + 'static,
+    idle_sensor: bool,
     mut written: impl FnMut(u8, u8) -> Result<()> + 'static,
 ) -> Link {
     intercept(move |mouse, d| {
@@ -1042,7 +1266,12 @@ pub(crate) fn charging_dock(
                 assert_eq!((d[1], d[5], d[8]), (MOUSE, 2, 0));
                 mouse.reply = response(d, &[0, charge])
             }
-            (4, 0x85) => assert!(awake && !contact, "The sensor is asleep"),
+            (4, 0x85) => {
+                assert!(awake && !contact, "The sensor is asleep");
+                if idle_sensor {
+                    mouse.reply = response(d, &[0; 7]);
+                }
+            }
             (5, 0x84) => {
                 assert!(
                     awake || contact || matches!(charge, 1 | 4 | 5),
@@ -1059,6 +1288,213 @@ pub(crate) fn charging_dock(
         }
         Ok(())
     })
+}
+
+#[test]
+fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() -> Result<()> {
+    use crate::lighting::{Lighting, PowerEvent};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    let blue = Light {
+        effect: 1,
+        rgb: [0, 0, 252],
+        ..Light::default()
+    };
+    let before = crate::device::effect_data(0, 4, blue);
+    let off = vec![0, 4, 0, 0, 0, 0];
+    for case in [
+        "charging",
+        "contact delayed",
+        "charge lost",
+        "charge unknown",
+        "lost ack",
+        "refused",
+        "refused restore",
+        "changed",
+        "external",
+        "slot",
+        "reused slot",
+        "unplugged",
+        "unknown",
+        "no contact",
+    ] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let observed = writes.clone();
+        let wake = Rc::new(Cell::new(false));
+        let awake = wake.clone();
+        let mut initial = Some(match case {
+            "unknown" => vec![0, 4, 8, 0, 0, 0],
+            "changed" => vec![0, 4, 1, 0, 0, 1, 5, 5, 5],
+            _ => before.clone(),
+        });
+        let mut charge_reads = 0;
+        let mut l = intercept(move |mouse, d| {
+            if let Some(effect) = initial.take() {
+                mouse.values.insert((MOUSE, 15, 2, vec![0, 4]), effect);
+            }
+            if awake.get() && case == "external" {
+                mouse
+                    .values
+                    .insert((MOUSE, 15, 2, vec![0, 4]), vec![0, 4, 1, 0, 0, 1, 8, 9, 10]);
+            }
+            let contact = match case {
+                "no contact" | "contact delayed" | "charge lost" | "charge unknown" => false,
+                "unplugged" => !awake.get(),
+                _ => true,
+            };
+            if (case == "refused" || case == "refused restore" && awake.get()) && d[6..8] == [15, 2]
+            {
+                observed
+                    .borrow_mut()
+                    .push(d[8..8 + usize::from(d[5])].to_vec());
+                bail!("Effect unavailable while charging")
+            }
+            mouse.send(d)?;
+            match (d[6], d[7]) {
+                (0, 0xbb) => mouse.reply = response(d, &[contact.into()]),
+                (7, 0x84) => {
+                    charge_reads += 1;
+                    let charge = match case {
+                        "contact delayed" => 1,
+                        "charge lost" => u8::from(charge_reads == 1),
+                        "charge unknown" => 255,
+                        _ => contact.into(),
+                    };
+                    mouse.reply = response(d, &[0, charge]);
+                }
+                (5, 0x84) if case == "slot" && awake.get() => mouse.reply = response(d, &[2]),
+                (5, 0x84) if case == "reused slot" => mouse.reply = response(d, &[2]),
+                (5, 0x88) if case == "reused slot" => {
+                    let key = Slot {
+                        id: 2,
+                        label: "Work".into(),
+                        identity: Some([if awake.get() { 5 } else { 3 }; 16]),
+                    };
+                    mouse.reply = response(d, &header_page(d, &key));
+                }
+                (15, 4 | 2) => {
+                    assert!(
+                        !awake.get() || !matches!(case, "reused slot" | "slot"),
+                        "new profile received a SET"
+                    );
+                    assert_eq!((d[1], d[8]), (MOUSE, 0));
+                    assert!(d[9] == 4 || (d[9] == 5 && d[7] == 4));
+                    if d[7] == 2 {
+                        observed
+                            .borrow_mut()
+                            .push(d[8..8 + usize::from(d[5])].to_vec());
+                        if case == "lost ack" {
+                            bail!("Missing reply")
+                        }
+                    }
+                }
+                _ => assert!(d[7] >= 128),
+            }
+            Ok(())
+        });
+        let mut rules = Lighting::default();
+        rules.enable(
+            &mut l,
+            &Profile {
+                target: Target::Mouse,
+                options: LightOptions {
+                    sleep_off: true,
+                    ..Default::default()
+                },
+                // The thumb grid has no charging override. Its brightness
+                // must still recover if the logo's effect changes.
+                lights: [(4, blue), (5, Light { effect: 0, ..blue })].into(),
+                ..Default::default()
+            },
+        )?;
+        for attempt in 0..2 {
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            if attempt == 0 {
+                let check = rules.before_sleep().unwrap();
+                assert_eq!(check.zero_levels, Some(2), "{case}");
+                assert_eq!(
+                    check.charging,
+                    !matches!(case, "no contact" | "charge unknown" | "charge lost"),
+                    "{case}"
+                );
+                let sent = !matches!(
+                    case,
+                    "unknown" | "changed" | "no contact" | "charge unknown" | "charge lost"
+                );
+                assert_eq!(check.attempted, usize::from(sent), "{case}");
+                assert_eq!(
+                    check.confirmed,
+                    usize::from(sent && case != "refused"),
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                [0, 4, 0]
+            );
+        }
+        let covers = !matches!(
+            case,
+            "unknown" | "changed" | "no contact" | "charge unknown" | "charge lost"
+        );
+        if covers {
+            assert_eq!(&*writes.borrow(), std::slice::from_ref(&off), "{case}");
+        } else {
+            assert!(writes.borrow().is_empty(), "{case}");
+        }
+        wake.set(true);
+        let result = rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()));
+        assert_eq!(rules.before_sleep(), None);
+        assert_eq!(
+            crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 5])?,
+            [
+                0,
+                5,
+                if matches!(case, "slot" | "reused slot") {
+                    0
+                } else {
+                    100
+                }
+            ],
+            "{case}"
+        );
+        if matches!(
+            case,
+            "slot" | "reused slot" | "external" | "refused restore"
+        ) {
+            assert!(result.is_err());
+            // stop() must not brighten an effect it no longer owns or
+            // retry a restore whose outcome could not be established.
+            assert_eq!(
+                crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                [0, 4, 0],
+                "{case}"
+            );
+            if case == "refused restore" {
+                assert_eq!(&*writes.borrow(), &[off.clone(), before.clone()]);
+            } else {
+                assert_eq!(&*writes.borrow(), std::slice::from_ref(&off));
+            }
+            continue;
+        } else {
+            result?;
+        }
+        if covers && case != "refused" {
+            assert_eq!(&*writes.borrow(), &[off.clone(), before.clone()], "{case}");
+            let (current, raw) = l.read_light_raw(4, 0)?;
+            assert!(blue.matches_effect(&current));
+            assert_eq!(raw, 100);
+        } else {
+            assert_eq!(writes.borrow().len(), usize::from(covers), "{case}");
+            assert_eq!(
+                crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                [0, 4, 100]
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Simulate the paired mouse reports independently of each other. Reject
@@ -1087,6 +1523,49 @@ pub fn power_reports(read: impl Fn() -> (u8, u8, u8) + 'static) -> Link {
 }
 
 #[test]
+fn catalog_mouse_battery_preserves_levels_and_distinguishes_missing_status() {
+    use crate::catalog::{Charge, Control, PRODUCTS, Session};
+    for p in PRODUCTS
+        .values()
+        .filter(|p| p.family == "Mouse" && matches!(p.variant, "Main" | "Receiver"))
+    {
+        let Some(&Control::Battery(tx @ (0x1f | 0x3f | 0xff))) = p.battery_control() else {
+            continue;
+        };
+        let sample = move |raw, status: Option<u8>| {
+            let mut link = intercept(move |mouse, d| {
+                assert_eq!(d[1], tx);
+                assert_eq!(d[5..7], [2, 7]);
+                assert_eq!(d[8..10], [0, 0]);
+                let value = match d[7] {
+                    0x80 => raw,
+                    0x84 => {
+                        status.ok_or_else(|| anyhow::anyhow!("Charge temporarily unavailable"))?
+                    }
+                    _ => panic!("unexpected battery command"),
+                };
+                mouse.reply = response(d, &[0, value]);
+                Ok(())
+            });
+            link.pid = p.pid;
+            with_control_links(vec![link], || {
+                Session::default().battery(p.pid, &Default::default())
+            })
+            .unwrap()
+        };
+        let (level, charge) = sample(26, None);
+        assert_eq!(level, 10, "{:04X}", p.pid);
+        if charge == Charge::LevelOnly {
+            assert_eq!(sample(254, Some(1)), (99, Charge::LevelOnly));
+        } else {
+            assert_eq!(charge, Charge::Unavailable);
+            assert_eq!(sample(254, Some(4)), (99, Charge::Fast));
+            assert_eq!(sample(255, Some(0)), (100, Charge::Known(false)));
+        }
+    }
+}
+
+#[test]
 fn full_scale_and_charge_status_are_independent() {
     for (raw, status, expected) in [
         (255, 0, (100, false)),
@@ -1100,10 +1579,15 @@ fn full_scale_and_charge_status_are_independent() {
         (0, 1, (0, true)),
     ] {
         let mut link = power_reports(move || (raw, status, 1));
-        assert_eq!(link.power().unwrap(), expected);
+        let (level, charge) = link.power().unwrap();
+        assert_eq!((level, charge.active()), (expected.0, Some(expected.1)));
     }
     let mut invalid = power_reports(|| (255, 255, 2));
-    assert!(invalid.power().is_err());
+    assert_eq!(
+        invalid.power().unwrap(),
+        (100, crate::catalog::Charge::Unavailable)
+    );
+    assert!(invalid.charging().is_err());
     assert_eq!(invalid.on_dock(), None);
 }
 
@@ -1190,7 +1674,7 @@ fn charging_mouse_can_confirm_free_spin_after_a_transient_read_failure() {
         speed: 0,
         ..Profile::default()
     };
-    assert!(l.power().unwrap().1);
+    assert_eq!(l.power().unwrap().1.active(), Some(true));
     l.apply(Area::Wheel, &p).unwrap();
     assert_eq!(l.get(2, 0x30, 2, &[0]).unwrap(), [0, 1]);
 }
@@ -1386,6 +1870,81 @@ fn lost_last_ack_recovers_exact_upload_and_assignment_uses_one_inventory() {
     count.set(0);
     l.apply(Area::Keys, &p).unwrap();
     assert_eq!(count.get(), 1);
+}
+
+#[test]
+fn rejected_macro_pages_do_not_own_matching_bytes_from_another_writer() {
+    // The second page is followed by an empty tail in the first case and
+    // completes the macro in the second. Neither permits cleanup or success.
+    for steps in [96, 64] {
+        let mut l = intercept(|m, d| {
+            full_inventory(m, d)?;
+            if d[6..8] == [6, 9] && d[13] == 64 {
+                // Model the same bytes supplied independently of our refusal.
+                m.reply[0] = 3;
+                m.reply[88] = checksum(&m.reply);
+            }
+            Ok(())
+        });
+        let mut seq = example_macro();
+        seq.steps = seq.steps.iter().cycle().take(steps).cloned().collect();
+        let err = l.upload(&seq).unwrap_err();
+        assert_eq!(l.macro_ids().unwrap(), [1], "{err:#}");
+        let status = err.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+        assert_eq!(status.code_for(DOCK), Some(3));
+    }
+}
+
+#[test]
+fn recovery_does_not_claim_refused_macro_metadata() {
+    for offset in [0, 64] {
+        let mut l = intercept(move |m, d| {
+            full_inventory(m, d)?;
+            if d[6..8] == [6, 12] && d[11] == offset {
+                m.reply[0] = 3;
+                m.reply[88] = checksum(&m.reply);
+            }
+            Ok(())
+        });
+        let mut seq = example_macro();
+        seq.name = "A name long enough to span a second metadata page".into();
+        let err = l.upload(&seq).unwrap_err();
+        assert_eq!(l.macro_ids().unwrap(), [1], "{err:#}");
+        let status = err.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+        assert_eq!(status.code_for(DOCK), Some(3));
+    }
+}
+
+#[test]
+fn macro_recovery_distinguishes_a_timeout_from_a_refusal_with_an_empty_tail() {
+    for timeout in [false, true] {
+        let mut l = intercept(move |m, d| {
+            if d[6..8] != [6, 9] || d[13] != 64 {
+                return full_inventory(m, d);
+            }
+            if timeout {
+                full_inventory(m, d)?;
+                m.reply[0] = 4;
+            } else {
+                // The last page was refused. Only our first page is present.
+                m.reply = response(d, &[]);
+                m.reply[0] = 3;
+            }
+            m.reply[88] = checksum(&m.reply);
+            Ok(())
+        });
+        let mut seq = example_macro();
+        seq.steps = seq.steps.iter().cycle().take(48).cloned().collect();
+        let result = l.upload(&seq);
+        if timeout {
+            assert_eq!(l.read_macro(result.unwrap()).unwrap(), seq);
+        } else {
+            let err = result.unwrap_err();
+            assert!(l.macro_ids().unwrap().is_empty(), "{err:#}");
+            let status = err.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+            assert_eq!(status.code_for(DOCK), Some(3));
+        }
+    }
 }
 
 #[test]
@@ -1745,6 +2304,70 @@ fn cleanup_allows_one_exact_unacknowledged_chunk_but_never_torn_or_unexpected_by
             assert_eq!(l.macro_ids().unwrap(), [1]);
         }
     }
+}
+
+#[test]
+fn naga_shared_dock_requires_live_2k_and_current_mouse_firmware() -> Result<()> {
+    use std::{cell::Cell, rc::Rc};
+
+    let firmware = Rc::new(Cell::new([1, 2, 0, 0]));
+    let peer = Rc::new(Cell::new(0x90));
+    let writes = Rc::new(Cell::new(0));
+    let mut l = intercept({
+        let firmware = firmware.clone();
+        let peer = peer.clone();
+        let writes = writes.clone();
+        move |m, d| {
+            match (d[6], d[7]) {
+                (0, 0xbf) => {
+                    assert_eq!(d[1], BASE);
+                    m.reply = response(d, &[2, 1, 0, 0xe8, 0, 2, peer.get()]);
+                }
+                (0, 0x87) => {
+                    assert_eq!((d[1], d[5]), (MOUSE, 4));
+                    m.reply = response(d, &firmware.get());
+                }
+                (0, 0x40) => {
+                    assert_eq!((d[1], d[5], d[8], d[9]), (MOUSE, 2, 0, 4));
+                    writes.set(writes.get() + 1);
+                    m.send(d)?;
+                }
+                _ => {
+                    assert!(d[7] >= 128);
+                    m.send(d)?;
+                }
+            }
+            Ok(())
+        }
+    });
+    let before = l.polling()?;
+    let snapshot = l.snapshot(true)?;
+    assert_eq!(snapshot.shared_2k_peer, Some(0x290));
+    assert_eq!(l.polling_limit()?, 2000);
+    for v in [[1, 1, 99, 0], [0, 2, 0, 0], [2, 255, 0, 0], [255; 4]] {
+        firmware.set(v);
+        assert_eq!(l.polling_limit()?, 1000);
+        assert!(l.set_rate(before, 2000).is_err());
+    }
+    firmware.set([1, 2, 0, 0]);
+    assert!(l.set_rate(before, 4000).is_err());
+    assert!(l.set_rate(before, 8000).is_err());
+    assert!(
+        l.set_rate_guarded(before, 2000, |_| {
+            peer.set(0x5c);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(writes.get(), 0);
+    assert_eq!(l.set_rate(before, 2000)?.hz, 2000);
+    assert_eq!(writes.get(), 1);
+    let live = l.snapshot(true)?;
+    assert_eq!(
+        (live.shared_2k_peer, live.hz, live.stored_hz),
+        (Some(0x25c), Some(2000), Some(1000))
+    );
+    Ok(())
 }
 
 #[test]
