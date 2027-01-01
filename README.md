@@ -7,7 +7,14 @@ UnSynapsed is an open-source alternative to Razer Synapse for **Windows, macOS, 
 
 **Your profiles and macros stay on your computer.** UnSynapsed works offline, requires no account, and collects no telemetry.
 
-Full parity still needs work, particularly physical hardware validation, native macOS and Linux testing, legacy imports, duplicate handling and some driver-dependent Windows remaps.
+Full parity still needs work, particularly physical hardware validation, native macOS and Linux testing, legacy imports, duplicate handling and some driver-dependent Windows remaps.## What you can do
+
+## Screenshots
+
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/dashboard.png" alt="Check battery levels for your mouse, keyboard and headset" width="800" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/mouse-performance.png" alt="Set the Naga V3 Pro to 8,000 Hz through a Mouse Dock V2 Pro" width="800" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/chroma-studio.png" alt="Build a lighting gradient in Chroma Studio" width="800" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/virtual-surround.png" alt="Position virtual speakers for a BlackShark V3 Pro" width="800" height="600">
 
 ## What you can do
 
