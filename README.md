@@ -11,10 +11,10 @@ Full parity still needs work, particularly physical hardware validation, native 
 
 ## Screenshots
 
-<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/dashboard.png" alt="Check battery levels for your mouse, keyboard and headset" width="800" height="600">
-<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/mouse-performance.png" alt="Set the Naga V3 Pro to 8,000 Hz through a Mouse Dock V2 Pro" width="800" height="600">
-<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/chroma-studio.png" alt="Build a lighting gradient in Chroma Studio" width="800" height="600">
-<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/virtual-surround.png" alt="Position virtual speakers for a BlackShark V3 Pro" width="800" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/dashboard.png" alt="Check battery levels for your mouse, keyboard and headset" width="900" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/mouse-performance.png" alt="Set the Naga V3 Pro to 8,000 Hz through a Mouse Dock V2 Pro" width="900" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/chroma-studio.png" alt="Build a lighting gradient in Chroma Studio" width="900" height="600">
+<img src="https://raw.githubusercontent.com/remesis/UnSynapsed/main/docs/screenshots/virtual-surround.png" alt="Position virtual speakers for a BlackShark V3 Pro" width="900" height="600">
 
 ## What you can do
 
